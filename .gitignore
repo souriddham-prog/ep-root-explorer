@@ -1,0 +1,12 @@
+﻿.venv/
+__pycache__/
+*.pyc
+py_bridge/*.dll
+py_bridge/*.so
+java_ui/out/
+*.class
+cpp_core/eigen/
+outputs/*.npz
+cline_responses/
+agent_logs/
+*.log
