@@ -1,13 +1,14 @@
-// EP Root-Locus Explorer — Milestone 1 C-ABI shared library.
+// EP Root-Locus Explorer — Milestone 1 & 2 C-ABI shared library.
 //
 // Build (Windows, per docs/CONTRACT.md):
 //   g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen ^
 //       cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ ^
 //       -o py_bridge/ep_engine.dll
 //
-// Milestone 2/3 exports are stubbed to return -3 so the ABI compiles cleanly.
+// Milestone 3 exports are stubbed to return -3 so the ABI compiles cleanly.
 
 #include "solver.hpp"
+#include "tracker.hpp"
 
 #ifdef _WIN32
   #define EP_API extern "C" __declspec(dllexport)
@@ -46,16 +47,14 @@ EP_API int ep_solve_single(
 }
 
 //------------------------------------------------------------------------------
-// Milestone 2 stubs (return -3 = INTERNAL_ERROR until implemented)
+// Milestone 2: Trajectory continuity tracker
 //------------------------------------------------------------------------------
 EP_API int ep_sweep_locus(
     int n, const double* a,
     double k_min, double k_max, int steps,
     int method, double* out_traj
 ) {
-    (void)n; (void)a; (void)k_min; (void)k_max; (void)steps;
-    (void)method; (void)out_traj;
-    return -3;
+    return ep::sweep_locus(n, a, k_min, k_max, steps, method, out_traj);
 }
 
 EP_API int ep_sweep_loop(
@@ -64,9 +63,9 @@ EP_API int ep_sweep_loop(
     double radius, int turns, int steps,
     int method, double* out_traj
 ) {
-    (void)n; (void)a; (void)k_center_re; (void)k_center_im;
-    (void)radius; (void)turns; (void)steps; (void)method; (void)out_traj;
-    return -3;
+    return ep::sweep_loop(
+        n, a, k_center_re, k_center_im, radius, turns, steps, method, out_traj
+    );
 }
 
 //------------------------------------------------------------------------------
