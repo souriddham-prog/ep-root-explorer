@@ -1,14 +1,8 @@
-// EP Root-Locus Explorer — Milestone 1 & 2 C-ABI shared library.
-//
-// Build (Windows, per docs/CONTRACT.md):
-//   g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen ^
-//       cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ ^
-//       -o py_bridge/ep_engine.dll
-//
-// Milestone 3 exports are stubbed to return -3 so the ABI compiles cleanly.
+﻿// EP Root-Locus Explorer — Milestone 1, 2 & 3 C-ABI shared library.
 
 #include "solver.hpp"
 #include "tracker.hpp"
+#include "ep_hunter.hpp"
 
 #ifdef _WIN32
   #define EP_API extern "C" __declspec(dllexport)
@@ -69,20 +63,18 @@ EP_API int ep_sweep_loop(
 }
 
 //------------------------------------------------------------------------------
-// Milestone 3 stubs (return -3 = INTERNAL_ERROR until implemented)
+// Milestone 3: exact EP2 and analytic EP3 hunters
 //------------------------------------------------------------------------------
 EP_API int ep_find_ep2_exact(
     int n, const double* a,
     double* out_x, double* out_k, int* out_count
 ) {
-    (void)n; (void)a; (void)out_x; (void)out_k; (void)out_count;
-    return -3;
+    return ep::find_ep2_exact(n, a, out_x, out_k, out_count);
 }
 
 EP_API int ep_find_ep3_analytic(
     double a1, double a3,
     double* out_a2, double* out_k_ep3, double* out_x_ep3
 ) {
-    (void)a1; (void)a3; (void)out_a2; (void)out_k_ep3; (void)out_x_ep3;
-    return -3;
+    return ep::find_ep3_analytic(a1, a3, out_a2, out_k_ep3, out_x_ep3);
 }

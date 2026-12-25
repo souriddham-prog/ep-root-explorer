@@ -1,4 +1,4 @@
-"""ctypes bindings for the EP engine shared library (ep_engine.dll / ep_engine.so).
+﻿"""ctypes bindings for the EP engine shared library (ep_engine.dll / ep_engine.so).
 
 Loads the native C-ABI solver and exposes:
 
@@ -76,23 +76,74 @@ _lib.ep_sweep_loop.argtypes = [
 ]
 _lib.ep_sweep_loop.restype = ctypes.c_int
 
-# Milestone 3 exports exist in the DLL but are stubbed to return -3.
-for _fn, _nargs in (
-    ("ep_find_ep2_exact", 5),
-    ("ep_find_ep3_analytic", 5),
-):
-    if hasattr(_lib, _fn):
-        _f = getattr(_lib, _fn)
-        _f.argtypes = [ctypes.c_int] * _nargs
-        _f.restype = ctypes.c_int
+# --- ep_find_ep2_exact -------------------------------------------------------
+_lib.ep_find_ep2_exact.argtypes = [
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_int),
+]
+_lib.ep_find_ep2_exact.restype = ctypes.c_int
 
+# --- ep_find_ep3_analytic ----------------------------------------------------
+_lib.ep_find_ep3_analytic.argtypes = [
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+]
+_lib.ep_find_ep3_analytic.restype = ctypes.c_int
 _RETURN_CODES = {
     0: "OK",
     -1: "INVALID_ARGS",
     -2: "CONVERGENCE_FAIL",
-    -3: "INTERNAL_ERROR (Milestone 3 stubbed)",
+    -3: "INTERNAL_ERROR",
 }
 
+
+def find_ep2_exact(a):
+    """Return all exact EP2 coordinates as ``(x_ep2, k_ep2)`` arrays."""
+    a_arr, n = _prepare_poles(a)
+    if n < 2:
+        raise ValueError("ep_find_ep2_exact: INVALID_ARGS (n must be >= 2)")
+
+    out_x = np.zeros(2 * n, dtype=np.float64)
+    out_k = np.zeros(2 * n, dtype=np.float64)
+    out_count = ctypes.c_int(0)
+    ret = _lib.ep_find_ep2_exact(
+        ctypes.c_int(n),
+        a_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.byref(out_count),
+    )
+    _check_ret("ep_find_ep2_exact", ret)
+
+    count = int(out_count.value)
+    if count < 0 or count > n:
+        raise RuntimeError(f"ep_find_ep2_exact: invalid output count {count}")
+    return (
+        out_x.view(np.complex128)[:count].copy(),
+        out_k.view(np.complex128)[:count].copy(),
+    )
+
+
+def find_ep3_analytic(a1, a3):
+    """Return the real EP3 slice as ``(a2, k_ep3, x_ep3)``."""
+    out_a2 = ctypes.c_double(0.0)
+    out_k = ctypes.c_double(0.0)
+    out_x = ctypes.c_double(0.0)
+    ret = _lib.ep_find_ep3_analytic(
+        ctypes.c_double(float(a1)),
+        ctypes.c_double(float(a3)),
+        ctypes.byref(out_a2),
+        ctypes.byref(out_k),
+        ctypes.byref(out_x),
+    )
+    _check_ret("ep_find_ep3_analytic", ret)
+    return float(out_a2.value), float(out_k.value), float(out_x.value)
 
 def _check_ret(fn_name, ret):
     if ret == 0:
@@ -242,3 +293,4 @@ def sweep_loop(a, k_center, radius, turns=1, steps=600, method=SOLVER_ABERTH):
     _check_ret("ep_sweep_loop", ret)
 
     return out.view(np.complex128).reshape(n_steps, n).copy()
+

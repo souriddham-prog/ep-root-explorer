@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Persistent line-delimited JSON bridge daemon for the EP Root-Locus Explorer.
+
+Launched via:
+    D:\\venvs\\sci314\\Scripts\\python.exe -u py_bridge/bridge_daemon.py
+
+Reads single-line UTF-8 JSON commands from stdin, dispatches to
+`py_bridge/engine_wrapper.py`, and writes single-line JSON responses to stdout
+with `flush=True`.
+
+Supported commands:
+    solve   : {"cmd":"solve","a":[...],"k_re":...,"k_im":...,"method":1}
+    sweep   : {"cmd":"sweep","a":[...],"k_min":-10.0,"k_max":10.0,"steps":400,"method":1}
+    braid   : {"cmd":"braid","a":[...],"k_re":...,"k_im":...,"radius":0.5,"turns":3,"steps":600,"method":1}
+    find_ep : {"cmd":"find_ep","a":[...]}
+    quit    : {"cmd":"quit"}
+"""
+
+import json
+import os
+import sys
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_HERE)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from py_bridge.engine_wrapper import (  # noqa: E402
+    SOLVER_ABERTH,
+    find_ep2_exact,
+    find_ep3_analytic,
+    solve_single,
+    sweep_locus,
+    sweep_loop,
+)
+
+
+def _emit(payload):
+    """Write a single-line JSON response and flush immediately."""
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
+    sys.stdout.flush()
+
+
+def _parse_poles(req):
+    a = req.get("a")
+    if not isinstance(a, list) or len(a) < 1:
+        raise ValueError("Field 'a' must be a non-empty list of real numbers")
+    return [float(v) for v in a]
+
+
+def _parse_method(req):
+    method = int(req.get("method", SOLVER_ABERTH))
+    if method not in (0, 1):
+        raise ValueError(f"Invalid solver method: {method} (expected 0 or 1)")
+    return method
+
+
+def _complex_list(arr):
+    return [[float(z.real), float(z.imag)] for z in arr]
+
+
+def _traj_to_branches(traj):
+    """Convert shape (steps, n) complex array to n branch lists of [re, im]."""
+    _, n = traj.shape
+    return [
+        [[float(z.real), float(z.imag)] for z in traj[:, branch]]
+        for branch in range(n)
+    ]
+
+
+def _handle_solve(req):
+    a = _parse_poles(req)
+    k_re = float(req.get("k_re", 0.0))
+    k_im = float(req.get("k_im", 0.0))
+    method = _parse_method(req)
+
+    t0 = time.perf_counter()
+    roots = solve_single(a, complex(k_re, k_im), method=method)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    return {
+        "status": "ok",
+        "cmd": "solve",
+        "k_re": k_re,
+        "k_im": k_im,
+        "roots": _complex_list(roots),
+        "latency_ms": latency_ms,
+    }
+
+
+def _handle_sweep(req):
+    a = _parse_poles(req)
+    k_min = float(req.get("k_min", -10.0))
+    k_max = float(req.get("k_max", 10.0))
+    steps = int(req.get("steps", 400))
+    method = _parse_method(req)
+
+    t0 = time.perf_counter()
+    traj = sweep_locus(a, k_min, k_max, steps=steps, method=method)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    return {
+        "status": "ok",
+        "cmd": "sweep",
+        "trajectories": _traj_to_branches(traj),
+        "latency_ms": latency_ms,
+    }
+
+
+def _handle_braid(req):
+    a = _parse_poles(req)
+    k_re = float(req.get("k_re", 0.0))
+    k_im = float(req.get("k_im", 0.0))
+    radius = float(req.get("radius", 0.5))
+    turns = int(req.get("turns", 1))
+    steps = int(req.get("steps", 600))
+    method = _parse_method(req)
+
+    t0 = time.perf_counter()
+    traj = sweep_loop(
+        a, complex(k_re, k_im), radius, turns=turns, steps=steps, method=method
+    )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    return {
+        "status": "ok",
+        "cmd": "braid",
+        "trajectories": _traj_to_branches(traj),
+        "latency_ms": latency_ms,
+    }
+
+
+def _handle_find_ep(req):
+    a = _parse_poles(req)
+    if len(a) < 2:
+        raise ValueError("find_ep requires at least 2 poles")
+
+    t0 = time.perf_counter()
+    x_ep2, k_ep2 = find_ep2_exact(a)
+
+    ep_points = []
+    for x_val, k_val in zip(x_ep2, k_ep2):
+        ep_points.append({
+            "k": float(k_val.real),
+            "k_im": float(k_val.imag),
+            "re": float(x_val.real),
+            "im": float(x_val.imag),
+            "order": 2,
+        })
+
+    # Detect exact EP3 manifold for n = 3 mixed-sign poles.
+    if len(a) == 3:
+        s_poles = sorted(a)
+        if s_poles[0] < 0.0 < s_poles[2]:
+            try:
+                a2_ep3, k_ep3, x_ep3 = find_ep3_analytic(s_poles[0], s_poles[2])
+                if abs(s_poles[1] - a2_ep3) < 1e-6:
+                    # Coalesce near-duplicate EP2 markers onto the single EP3 marker.
+                    filtered = [
+                        pt for pt in ep_points
+                        if abs(complex(pt["re"], pt["im"]) - x_ep3) > 1e-4
+                    ]
+                    filtered.append({
+                        "k": float(k_ep3),
+                        "k_im": 0.0,
+                        "re": float(x_ep3),
+                        "im": 0.0,
+                        "order": 3,
+                    })
+                    ep_points = filtered
+            except Exception:
+                pass
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    return {
+        "status": "ok",
+        "cmd": "find_ep",
+        "ep_points": ep_points,
+        "latency_ms": latency_ms,
+    }
+
+
+def _dispatch(req):
+    if not isinstance(req, dict):
+        raise ValueError("Request must be a JSON object")
+    cmd = req.get("cmd")
+    if cmd == "solve":
+        return _handle_solve(req), False
+    if cmd == "sweep":
+        return _handle_sweep(req), False
+    if cmd == "braid":
+        return _handle_braid(req), False
+    if cmd == "find_ep":
+        return _handle_find_ep(req), False
+    if cmd == "quit":
+        return {"status": "ok", "cmd": "quit"}, True
+    raise ValueError(f"Unknown command: {cmd!r}")
+
+
+def main():
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            req = json.loads(text)
+            resp, should_quit = _dispatch(req)
+            _emit(resp)
+            if should_quit:
+                break
+        except Exception as exc:
+            _emit({"status": "error", "message": str(exc)})
+
+
+if __name__ == "__main__":
+    main()
