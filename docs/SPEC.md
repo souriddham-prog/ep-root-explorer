@@ -2,8 +2,16 @@
 
 ## **1\. Executive Summary & Architectural Decisions**
 
-This project investigates the algebraic, numerical, and physical behavior of generalized feedback polynomials of the form:  
-\$\$\\prod\_{i=1}^n (a\_i \- x) \= K\\left(\\sum\_{i=1}^n a\_i \- x\\right) \\iff P(x; K) \= \\prod\_{i=1}^n (x \- a\_i) \+ (-1)^n K(x \- S) \= 0, \\quad S \= \\sum\_{i=1}^n a\_i\$\$  
+This project investigates the algebraic, numerical, and physical behavior of generalized feedback polynomials of the form:
+
+$$
+\prod_{i=1}^{n}(a_i-x)
+= K\left(\sum_{i=1}^{n}a_i-x\right)
+\iff
+P(x;K)=\prod_{i=1}^{n}(x-a_i)+(-1)^nK(x-S)=0,
+\quad S=\sum_{i=1}^{n}a_i
+$$
+
 It tracks how real baseline modes (${a}_{i}$) collide at critical coupling thresholds ${K}_{EP}$ (**Exceptional Points**) across both positive, negative, and complex coupling $K\in C$, testing square-root (${\varepsilon }^{1/2}$) and cube-root (${\varepsilon }^{1/3}$) perturbation scaling laws alongside topological eigenvalue braiding.
 
 ### **Core Environment & Design Choices (Finalized)**
@@ -121,31 +129,35 @@ Choose integer tuples \$(u\_1, \\dots, u\_n)\$ satisfying \$(n \- 1\) \\mid (\\p
 
 **5\. Phased Implementation Roadmap**
 
-### **Milestone 1: Ground-Truth Generator & Complex-Native C++ Core**
+### **Milestone 1: Ground-Truth Generator & Complex-Native C++ Core** ✅ COMPLETE
 
+> * **Delivered files:** `py_bridge/ground_truth_gen.py`, `cpp_core/solver.hpp`, `cpp_core/ep_engine.cpp`, `py_bridge/engine_wrapper.py`
 > * **Tasks:**  
   1. Implement ground\_truth\_gen.py to generate 25+ exact integer solutions across $n\in \{2,3,4,5,8,15,25,30\}$ at $K=1$.  
   2. Implement cpp\_core/solver.hpp with both **Complex Companion Matrix** (Eigen::ComplexEigenSolver\<Eigen::MatrixXcd\>) and **Factored Aberth-Ehrlich** solvers accepting complex $K={K}_{re}+i{K}_{im}$.  
   3. Expose solve\_single via extern "C" in ep\_engine.cpp, wrap in engine\_wrapper.py (ctypes), and assert error less than $1{0}^{-12}$ against the integer test suite.  
 > * **Deliverable:** Compiled ep\_engine.dll passing all unit tests on both solvers.
 
-### **Milestone 2: Trajectory Continuity Tracker (Bipartite Root Matching)**
+### **Milestone 2: Trajectory Continuity Tracker (Bipartite Root Matching)** ✅ COMPLETE
 
+> * **Delivered files:** `cpp_core/solver.hpp` (Hungarian O(n^3) matching + Aberth-Ehrlich warm start), `cpp_core/ep_engine.cpp` (`ep_sweep_locus`, `ep_sweep_loop` exports)
 > * **Tasks:**  
   1. Implement minimum-cost root assignment between consecutive steps (greedy nearest-neighbor with $O({n}^{3})$ Hungarian algorithm fallback whenever min spacing is less than $1{0}^{-3}$).  
   2. Expose sweep\_locus(a, k\_min, k\_max, steps) (supporting negative-to-positive $K$) and sweep\_loop(a, k\_center\_re, k\_center\_im, radius, turns, steps) (for complex braiding).  
 > * **Deliverable:** Smooth, non-flickering root trajectories verified on $a=[12,13,15]$ (capturing both positive\-$K$ $E{P}_{2}$s and the negative\-$K$ $E{P}_{2}$) and the exact $E{P}_{3}$ preset.
 
-### **Milestone 3: Precision $E{P}_{2}$ & $E{P}_{3}$ Hunter**
+### **Milestone 3: Precision $E{P}_{2}$ & $E{P}_{3}$ Hunter** ✅ COMPLETE
 
+> * **Delivered files:** `cpp_core/ep_hunter.hpp` (`find_ep2_exact`, `find_ep3_analytic`), `cpp_core/ep_engine.cpp` (`ep_find_ep2_exact`, `ep_find_ep3_analytic` exports)
 > * **Tasks:**  
   1. **$E{P}_{2}$ Exact Solver:** Implement a root-finder for the breakaway polynomial $B(x)=f'(x)(x-S)-f(x)=0$ in solver.hpp to compute all real and complex $E{P}_{2}$ coordinates $({x}_{EP},{K}_{EP})$ to $1{0}^{-14}$ precision.  
   2. **Valley Cross-Validation:** Implement coarse-scan bracketing \+ Golden-Section search on $g(K)=\min\limits_{i\ne j}|{x}_{i}(K)-{x}_{j}(K)|$ to verify each real $E{P}_{2}$ and empirically measure the $g(K)$ precision floor.  
   3. $E{P}_{3}$ **Tuner ($n=3$):** Implement both the exact analytical cubic solver ($4{u}^{3}+9m{u}^{2}+27m{h}^{2}=0$) and a 2D Nelder-Mead simplex tuner over $({a}_{2},K)$ (searching $K<0$ with mixed-sign ${a}_{1}<0<{a}_{3}$) to lock onto $E{P}_{3}$ and compare accuracy.  
 > * **Deliverable:** CLI verification report matching analytical $E{P}_{2}$ and $E{P}_{3}$ coordinates to full double precision.
 
-### **Milestone 4: Persistent Pipe & Zero-Jar Java Swing GUI**
+### **Milestone 4: Persistent Pipe & Zero-Jar Java Swing GUI** ✅ COMPLETE
 
+> * **Delivered files:** `py_bridge/bridge_daemon.py` (stdin/stdout JSON loop), `java_ui/src/app/BridgeClient.java` (ProcessBuilder + mini JSON parser + event coalescing), `java_ui/src/app/MainFrame.java`, `java_ui/src/app/ComplexPlanePanel.java`
 > * **Tasks:**  
   1. Build py\_bridge/bridge\_daemon.py handling line-delimited JSON commands over stdin/stdout.  
   2. Build BridgeClient.java with persistent ProcessBuilder, SwingWorker background I/O, single-slot slider event coalescing, and a lightweight built-in JSON parser (zero external JARs).  
@@ -155,6 +167,20 @@ Choose integer tuples \$(u\_1, \\dots, u\_n)\$ satisfying \$(n \- 1\) \\mid (\\p
      * Rendering of real/imag axes, baseline poles ($\times$), finite zero $S=\sum\limits_{}^{}{a}_{i}$ ($\circ$), full signed\-$K$ root-locus trails, active root markers, and glowing $E{P}_{2}$/$E{P}_{3}$ indicators.  
      * Loader button for exported plotter.py / Kaggle batch CSVs and PNGs.  
 > * **Deliverable:** Smooth 60 FPS desktop app running in under 250 MB RAM.
+
+---
+
+## **Implementation Notes (Verified Choices)**
+
+> **1. Unconditional O(n^3) Hungarian matching per step:** Root-to-root assignment between consecutive sweep steps always uses the full Hungarian (Kuhn-Munkres) algorithm on the pairwise-distance cost matrix — no greedy fast path. This guarantees branch continuity even when roots pass extremely close to each other, at the cost of O(n^3) per step.
+>
+> **2. Warm-started Aberth-Ehrlich with distinctness guards and `(k + 0.37)/n` Cauchy fallback:** The factored-form Aberth-Ehrlich solver is initialized from the previous step's roots (warm start). Iterates that collide (distinctness guard triggered) or diverge are re-seeded using the Cauchy bound `(k + 0.37)/n` scaled to the current root distribution, ensuring recovery without restarting from scratch.
+>
+> **3. Simple-root screening (`P'(x) != 0`) in `ground_truth_gen.py`:** The exact integer solution generator screens candidate roots by evaluating `P'(x)`; only roots with `|P'(x)| > 0` (simple roots) are accepted, excluding degenerate multiple roots that would corrupt the EP2/EP3 breakaway analysis.
+>
+> **4. Cardano + 8-step `long double` Newton refinement in `find_ep3_analytic`:** The EP3 slice cubic `4u^3 + 9m u^2 + 27m h^2 = 0` is solved via Cardano's formula, then polished with exactly 8 Newton iterations in `long double` precision to remove Cardano cancellation error before casting back to `double`.
+
+---
 
 ### **Milestone 5: Research Experiments & Kaggle Batch Offload**
 

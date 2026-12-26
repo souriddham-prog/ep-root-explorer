@@ -6,6 +6,7 @@
 - **C++ Compiler:** MinGW-w64 `g++` (GCC 14.2.0, C++17), Eigen headers at `cpp_core/eigen/`
 - **DLL Build Command:**
   `g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ -o py_bridge/ep_engine.dll`
+- **Windows Runtime Co-Location:** On MinGW builds, `py_bridge/libwinpthread-1.dll` must be co-located with `ep_engine.dll` (and reachable from the Python venv `Scripts/` directory) so that `ctypes.CDLL` can resolve the pthread dependency at DLL load time.
 - **Java:** Temurin JDK 17 (`javax.swing`), **zero external JARs**.
 
 ---
@@ -60,3 +61,34 @@ EP_API int ep_find_ep3_analytic(
     double a1, double a3,
     double* out_a2, double* out_k_ep3, double* out_x_ep3
 );
+
+## 3. Java <-> Python IPC Schema (line-delimited JSON)
+
+**Transport:** Java `ProcessBuilder` launches `python -u py_bridge/bridge_daemon.py` once; single-line UTF-8 JSON requests flow Java→Python via stdin, responses flow Python→Java via stdout (flushed after every line).
+
+### Request Schema (Java → Python)
+
+| Command | Request Keys |
+|---------|-------------|
+| `solve` | `{"cmd":"solve","a":[...],"k_re":<float>,"k_im":<float>,"method":<0\|1>}` |
+| `sweep` | `{"cmd":"sweep","a":[...],"k_min":<float>,"k_max":<float>,"steps":<int>,"method":<0\|1>}` |
+| `braid` | `{"cmd":"braid","a":[...],"k_re":<float>,"k_im":<float>,"radius":<float>,"turns":<int>,"steps":<int>,"method":<0\|1>}` |
+| `find_ep` | `{"cmd":"find_ep","a":[...]}` |
+| `quit` | `{"cmd":"quit"}` |
+
+### Response Schema (Python → Java)
+
+| Command | Response Keys |
+|---------|-------------|
+| `solve` | `{"status":"ok","cmd":"solve","k_re":<float>,"k_im":<float>,"roots":[[re,im],...],"latency_ms":<float>}` |
+| `sweep` | `{"status":"ok","cmd":"sweep","trajectories":[[[re,im],...],...],"latency_ms":<float>}` |
+| `braid` | `{"status":"ok","cmd":"braid","trajectories":[[[re,im],...],...],"latency_ms":<float>}` |
+| `find_ep` | `{"status":"ok","cmd":"find_ep","ep_points":[{"k":<float>,"k_im":<float>,"re":<float>,"im":<float>,"order":<int>}],"latency_ms":<float>}` |
+| `quit` | `{"status":"ok","cmd":"quit"}` |
+| `error` | `{"status":"error","message":"<string>"}` |
+
+**ep_point fields:** `k` (real coupling), `k_im` (imag coupling), `re` (root real part), `im` (root imag part), `order` (EP multiplicity: 2 or 3).
+
+**Root / trajectory layout:** Complex points are `[re, im]` pairs. `trajectories` is a list of branches, each branch is a list of `[re, im]` points across sweep steps.
+
+**Latency:** `latency_ms` is wall-clock solver time in milliseconds, included on every non-quit response.

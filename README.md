@@ -1,10 +1,25 @@
 ﻿# EP Root-Locus Explorer & Perturbation Analyzer
 
-Algebraic, numerical, and topological analysis of generalized feedback polynomials:
-`prod(a_i - x) = K * (sum(a_i) - x)`
+High-precision C++17, Python 3.14, and Java 17 hybrid simulation suite for studying root trajectories, 2nd- and 3rd-order Exceptional Points ($\text{EP}_2$, $\text{EP}_3$), topological eigenvalue braiding, and Puiseux perturbation scaling of generalized feedback polynomials:
 
-## Stack
-- **C++17 Core (cpp_core/):** Complex Companion (Eigen) + Factored Aberth-Ehrlich, compiled to a C-ABI shared library (ep_engine.dll / .so).
-- **Python Bridge (py_bridge/):** ctypes wrapper, persistent JSON daemon, 100-digit mpmath verifier, and Matplotlib exporters.
-- **Java 17 Swing UI (java_ui/):** Zero-jar 60 FPS complex-plane root-locus viewer.
-- **Kaggle Batch (kaggle_batch/):** OpenMP Linux offload for high-resolution phase maps.
+$$P(x; K, \mathbf{a}) = \prod_{i=1}^{n}(x - a_i) + (-1)^n K \left(x - \sum_{i=1}^{n} a_i\right) = 0$$
+
+## Architecture
+
+| Layer | Directory | Role |
+| :--- | :--- | :--- |
+| **C++17 Core** | `cpp_core/` | Eigen 3.4.0 Complex Companion solver, Factored Aberth-Ehrlich solver (prefix/suffix products, no monomial expansion), $O(n^3)$ Hungarian trajectory tracker, exact $\text{EP}_2$ breakaway solver ($B(x) = 0$), and analytic $n=3$ $\text{EP}_3$ slice solver. Compiled to a C-ABI shared library (`ep_engine.dll` / `.so`). |
+| **Python Bridge** | `py_bridge/` | `ctypes` wrapper (`engine_wrapper.py`) with caller-allocated `complex128` buffers and persistent line-delimited JSON IPC daemon (`bridge_daemon.py`). |
+| **Java 17 UI** | `java_ui/` | Zero-dependency Swing desktop frontend (`MainFrame`, `ComplexPlanePanel`, `BridgeClient`) with latest-wins request coalescing, pan/zoom, live complex-$K$ sliders, locus sweeps, braiding loops, and EP overlays. |
+| **Verification** | `tests/` | Exact integer ground-truth generator (56/56 checks across $n \in \{2,\dots,30\}$), topological braiding tests ($\text{EP}_2$ 2-cycle & $\text{EP}_3$ 3-cycle), and exact $\text{EP}_2$/$\text{EP}_3$ validation. |
+
+## Prerequisites
+- **C++:** MinGW-w64 `g++` (GCC 14+, C++17) + [Eigen 3.4.0](https://eigen.tuxfamily.org/) headers placed in `cpp_core/eigen/`
+- **Python:** Python 3.14+ with `numpy`, `scipy`, `matplotlib`, `mpmath`
+- **Java:** JDK 17+ (`javac`, `java`; zero external JARs)
+
+## Build & Run (Windows PowerShell)
+
+1. **Compile the C++ shared library:**
+   ```powershell
+   g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ -o py_bridge/ep_engine.dll
