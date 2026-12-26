@@ -23,3 +23,7 @@ $$P(x; K, \mathbf{a}) = \prod_{i=1}^{n}(x - a_i) + (-1)^n K \left(x - \sum_{i=1}
 1. **Compile the C++ shared library:**
    ```powershell
    g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ -o py_bridge/ep_engine.dll
+
+## Graph Cases
+![Exact EP3 manifold at K = -7](docs/assets/ep3_manifold.png)
+![n=3 complex-K locus at K = 0.55 + 0.55i](docs/assets/n3_complex_k.png)
