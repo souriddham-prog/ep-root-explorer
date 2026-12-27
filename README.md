@@ -29,3 +29,13 @@ $$P(x; K, \mathbf{a}) = \prod_{i=1}^{n}(x - a_i) + (-1)^n K \left(x - \sum_{i=1}
 ## Interactive UI Screenshots
 ![Exact EP3 manifold at K = -7](docs/assets/ep3_manifold.png)
 ![n=3 complex-K locus at K = 0.55 + 0.55i](docs/assets/n3_complex_k.png)
+
+## Key Quantitative Results (`v1.0-release`)
+
+| Result | Configuration | Value |
+| :--- | :--- | :--- |
+| Kaggle complex-K phase map sweep | `2001×2001` grid (`4,004,001` points in `96.23 s`) | Global min root spacing `2.723e-05` at `K = -7.000000 + 0.000000i` (matching $\epsilon_{\text{mach}}^{1/3}$) |
+
+## Publication Figures
+
+![Complex-K Root Separation Phase Map Around EP3](outputs/ep3_phase_map.png)

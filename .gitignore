@@ -10,3 +10,5 @@ outputs/*.npz
 cline_responses/
 agent_logs/
 *.log
+*.so
+*.npz
