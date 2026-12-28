@@ -12,6 +12,7 @@ import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
@@ -64,6 +65,7 @@ public final class MainFrame extends JFrame {
     private double[] currentPoles = {12.0, 13.0, 15.0};
     private boolean updatingControls;
     private String lastEpSummary = "none";
+    private final AtomicLong stateEpoch = new AtomicLong(0L);
 
     public MainFrame(BridgeClient bridge) {
         super("EP Root-Locus Explorer");
@@ -119,7 +121,6 @@ public final class MainFrame extends JFrame {
                     MainFrame.this.bridge.close();
                 }
                 dispose();
-                System.exit(0);
             }
         });
 
@@ -249,8 +250,14 @@ public final class MainFrame extends JFrame {
             triggerSolve();
         });
 
-        companionRadio.addActionListener(e -> triggerSolve());
-        aberthRadio.addActionListener(e -> triggerSolve());
+        companionRadio.addActionListener(e -> {
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+        aberthRadio.addActionListener(e -> {
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
 
         sweepBtn.addActionListener(e -> triggerSweep());
         braidBtn.addActionListener(e -> triggerBraid());
@@ -285,6 +292,7 @@ public final class MainFrame extends JFrame {
                 return;
             }
         }
+        stateEpoch.incrementAndGet();
         lastEpSummary = "none";
         canvas.setPoles(currentPoles);
         canvas.clearOverlays();
@@ -296,6 +304,7 @@ public final class MainFrame extends JFrame {
             double[] parsed = parsePolesText(polesField.getText());
             currentPoles = parsed;
             presetCombo.setSelectedIndex(3);
+            stateEpoch.incrementAndGet();
             lastEpSummary = "none";
             canvas.setPoles(currentPoles);
             canvas.clearOverlays();
@@ -341,71 +350,103 @@ public final class MainFrame extends JFrame {
         if (bridge == null) {
             return;
         }
+        final long epoch = stateEpoch.get();
         double kRe = getKRe();
         double kIm = getKIm();
-        bridge.solveAsync(currentPoles, kRe, kIm, selectedMethod(), resp -> {
-            if (!resp.isOk()) {
-                statusLabel.setText("Error (solve): " + resp.message);
-                return;
-            }
-            canvas.setCurrentRoots(resp.roots);
-            updateStatus(kRe, kIm, resp.latencyMs);
-        });
+        try {
+            bridge.solveAsync(currentPoles, kRe, kIm, selectedMethod(), resp -> {
+                if (epoch != stateEpoch.get()) {
+                    return;
+                }
+                if (!resp.isOk()) {
+                    statusLabel.setText("Error (solve): " + resp.message);
+                    return;
+                }
+                canvas.setCurrentRoots(resp.roots);
+                updateStatus(kRe, kIm, resp.latencyMs);
+            });
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (solve): " + ex.getMessage());
+        }
     }
 
     private void triggerSweep() {
         if (bridge == null) {
             return;
         }
+        final long epoch = stateEpoch.get();
         double kRe = getKRe();
         double kIm = getKIm();
         double kMin = Math.min(-10.0, kRe - 2.0);
         double kMax = Math.max(10.0, kRe + 2.0);
-        bridge.sweepAsync(currentPoles, kMin, kMax, 400, selectedMethod(), resp -> {
-            if (!resp.isOk()) {
-                statusLabel.setText("Error (sweep): " + resp.message);
-                return;
-            }
-            canvas.setTrajectories(resp.trajectories);
-            canvas.autoFit();
-            updateStatus(kRe, kIm, resp.latencyMs);
-        });
+        try {
+            bridge.sweepAsync(currentPoles, kMin, kMax, 400, selectedMethod(), resp -> {
+                if (epoch != stateEpoch.get()) {
+                    return;
+                }
+                if (!resp.isOk()) {
+                    statusLabel.setText("Error (sweep): " + resp.message);
+                    return;
+                }
+                canvas.setTrajectories(resp.trajectories);
+                canvas.autoFit();
+                updateStatus(kRe, kIm, resp.latencyMs);
+            });
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (sweep): " + ex.getMessage());
+        }
     }
 
     private void triggerBraid() {
         if (bridge == null) {
             return;
         }
+        final long epoch = stateEpoch.get();
         double kRe = getKRe();
         double kIm = getKIm();
         double radius = ((Number) radiusSpinner.getValue()).doubleValue();
         int turns = ((Number) turnsSpinner.getValue()).intValue();
-        bridge.braidAsync(currentPoles, kRe, kIm, radius, turns, 600, selectedMethod(), resp -> {
-            if (!resp.isOk()) {
-                statusLabel.setText("Error (braid): " + resp.message);
-                return;
-            }
-            canvas.setTrajectories(resp.trajectories);
-            canvas.autoFit();
-            updateStatus(kRe, kIm, resp.latencyMs);
-        });
+        try {
+            bridge.braidAsync(currentPoles, kRe, kIm, radius, turns, 600, selectedMethod(), resp -> {
+                if (epoch != stateEpoch.get()) {
+                    return;
+                }
+                if (!resp.isOk()) {
+                    statusLabel.setText("Error (braid): " + resp.message);
+                    return;
+                }
+                canvas.setTrajectories(resp.trajectories);
+                canvas.autoFit();
+                updateStatus(kRe, kIm, resp.latencyMs);
+            });
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (braid): " + ex.getMessage());
+        }
     }
 
     private void triggerFindEp() {
         if (bridge == null) {
             return;
         }
+        final long epoch = stateEpoch.get();
         double kRe = getKRe();
         double kIm = getKIm();
-        bridge.findEpAsync(currentPoles, resp -> {
-            if (!resp.isOk()) {
-                statusLabel.setText("Error (find_ep): " + resp.message);
-                return;
-            }
-            canvas.setEpPoints(resp.epPoints);
-            lastEpSummary = summarizeEps(resp.epPoints);
-            updateStatus(kRe, kIm, resp.latencyMs);
-        });
+        try {
+            bridge.findEpAsync(currentPoles, resp -> {
+                if (epoch != stateEpoch.get()) {
+                    return;
+                }
+                if (!resp.isOk()) {
+                    statusLabel.setText("Error (find_ep): " + resp.message);
+                    return;
+                }
+                canvas.setEpPoints(resp.epPoints);
+                lastEpSummary = summarizeEps(resp.epPoints);
+                updateStatus(kRe, kIm, resp.latencyMs);
+            });
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (find_ep): " + ex.getMessage());
+        }
     }
 
     private void updateStatus(double kRe, double kIm, double latencyMs) {
@@ -443,7 +484,7 @@ public final class MainFrame extends JFrame {
         if (text == null || text.trim().isEmpty()) {
             throw new IllegalArgumentException("Please enter comma-separated real poles");
         }
-        String[] parts = text.split(",");
+        String[] parts = text.split(",", -1);
         double[] values = new double[parts.length];
         for (int i = 0; i < parts.length; i++) {
             String tok = parts[i].trim();

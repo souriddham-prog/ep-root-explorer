@@ -1,21 +1,13 @@
 #pragma once
 
-// EP Root-Locus Explorer — Milestone 1 complex-native solver core.
-//
-// solve_companion : monic companion matrix via Eigen::ComplexEigenSolver<Eigen::MatrixXcd>
-// solve_aberth   : factored-form Aberth-Ehrlich (prefix/suffix products, no monomial expansion)
-//
-// Both solve P(x; K) = prod(x - a_i) + (-1)^n * K * (x - S) = 0,  S = sum(a_i),
-// accepting complex K = K_re + i*K_im.
-
 #ifndef EP_SOLVER_HPP
 #define EP_SOLVER_HPP
 
-#include <complex>
-#include <vector>
-#include <cmath>
 #include <algorithm>
+#include <cmath>
+#include <complex>
 #include <utility>
+#include <vector>
 
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
@@ -26,9 +18,10 @@ using Complex = std::complex<double>;
 using CVec = Eigen::VectorXcd;
 using CMat = Eigen::MatrixXcd;
 
-// Evaluate f(x) = prod(x - a_i) and f'(x) = sum_k prod_{j != k} (x - a_j)
-// directly in factored form using prefix/suffix products (no monomial expansion,
-// no division by (x - a_i), so it stays safe when x is close to a pole).
+inline bool is_finite_complex(const Complex& z) {
+    return std::isfinite(z.real()) && std::isfinite(z.imag());
+}
+
 inline void factored_f_and_fp(int n, const Complex* a, const Complex& x,
                               Complex& f, Complex& fp) {
     std::vector<Complex> pref(n + 1), suff(n + 1);
@@ -41,18 +34,23 @@ inline void factored_f_and_fp(int n, const Complex* a, const Complex& x,
     for (int k = 0; k < n; ++k) fp += pref[k] * suff[k + 1];
 }
 
-//------------------------------------------------------------------------------
-// Companion-matrix solver (monic form, Eigen ComplexEigenSolver)
-//------------------------------------------------------------------------------
-inline void solve_companion(int n, const Complex* a, const Complex& K,
+inline bool solve_companion(int n, const Complex* a, const Complex& K,
                             std::vector<Complex>& roots) {
-    roots.assign(n, Complex(0.0, 0.0));
-    if (n < 1) return;
+    roots.clear();
+    if (n < 1 || a == nullptr || !is_finite_complex(K)) return false;
+    for (int i = 0; i < n; ++i) {
+        if (!is_finite_complex(a[i])) return false;
+    }
+
+    if (n == 1) {
+        if (std::abs(Complex(1.0, 0.0) - K) <= 1e-15) return false;
+        roots.assign(1, a[0]);
+        return true;
+    }
 
     Complex S(0.0, 0.0);
     for (int i = 0; i < n; ++i) S += a[i];
 
-    // f(x) = prod(x - a_i) = sum_{j=0}^{n} poly[j] x^j,  poly[n] = 1
     CVec poly = CVec::Zero(n + 1);
     poly(0) = Complex(1.0, 0.0);
     for (int i = 0; i < n; ++i) {
@@ -65,32 +63,46 @@ inline void solve_companion(int n, const Complex* a, const Complex& K,
         poly = np;
     }
 
-    // P(x) = f(x) + (-1)^n K (x - S)
-    //      = x^n + ... + c_1 x + c_0
-    // c_j = poly[j] for j >= 2 ; c_1 = poly[1] + (-1)^n K ; c_0 = poly[0] - (-1)^n K S
     CVec c = poly;
     Complex sgn = (n % 2 == 0) ? Complex(1.0, 0.0) : Complex(-1.0, 0.0);
     c(1) += sgn * K;
     c(0) -= sgn * K * S;
 
-    // Frobenius companion matrix (last-column form):
-    // det(lambda I - C) = lambda^n + c[n-1] lambda^{n-1} + ... + c[1] lambda + c[0]
-    CMat C = CMat::Zero(n, n);
-    for (int i = 0; i < n; ++i) C(i, n - 1) = -c(i); // last column = -c_0 ... -c_{n-1}
-    for (int i = 1; i < n; ++i) C(i, i - 1) = Complex(1.0, 0.0); // subdiagonal ones
+    for (int i = 0; i <= n; ++i) {
+        if (!is_finite_complex(c(i))) return false;
+    }
 
-    Eigen::ComplexEigenSolver<CMat> ces(C);
+    CMat C = CMat::Zero(n, n);
+    for (int i = 0; i < n; ++i) C(i, n - 1) = -c(i);
+    for (int i = 1; i < n; ++i) C(i, i - 1) = Complex(1.0, 0.0);
+
+    Eigen::ComplexEigenSolver<CMat> ces(C, false);
+    if (ces.info() != Eigen::Success) return false;
+
     CVec eig = ces.eigenvalues();
-    for (int i = 0; i < n; ++i) roots[i] = eig(i);
+    if (eig.size() != n) return false;
+
+    roots.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (!is_finite_complex(eig(i))) return false;
+        roots[i] = eig(i);
+    }
+    return true;
 }
 
-//------------------------------------------------------------------------------
-// Factored-form Aberth-Ehrlich solver
-//------------------------------------------------------------------------------
-inline void solve_aberth(int n, const Complex* a, const Complex& K,
+inline bool solve_aberth(int n, const Complex* a, const Complex& K,
                          std::vector<Complex>& roots) {
-    roots.assign(n, Complex(0.0, 0.0));
-    if (n < 1) return;
+    roots.clear();
+    if (n < 1 || a == nullptr || !is_finite_complex(K)) return false;
+    for (int i = 0; i < n; ++i) {
+        if (!is_finite_complex(a[i])) return false;
+    }
+
+    if (n == 1) {
+        if (std::abs(Complex(1.0, 0.0) - K) <= 1e-15) return false;
+        roots.assign(1, a[0]);
+        return true;
+    }
 
     Complex S(0.0, 0.0);
     double M = 0.0;
@@ -98,24 +110,32 @@ inline void solve_aberth(int n, const Complex* a, const Complex& K,
         S += a[i];
         M = std::max(M, std::abs(a[i]));
     }
+    if (!is_finite_complex(S) || !std::isfinite(M)) return false;
+
     Complex sgn = (n % 2 == 0) ? Complex(1.0, 0.0) : Complex(-1.0, 0.0);
 
-    // Cauchy-type bound enclosing all roots:
-    // |x| <= max( 2*max|a_i|, 2|S|, (1.5 |K| 2^n)^(1/(n-1)) ) + 1
     double term1 = 2.0 * M;
     double term2 = 2.0 * std::abs(S);
     double term3 = 0.0;
-    if (n > 1) {
-        double val = 1.5 * std::abs(K) * std::pow(2.0, static_cast<double>(n));
-        term3 = std::pow(val, 1.0 / static_cast<double>(n - 1));
+    double k_abs = std::abs(K);
+    if (n > 1 && k_abs > 0.0) {
+        double dn = static_cast<double>(n);
+        double log_term = (std::log(1.5) + std::log(k_abs) + dn * std::log(2.0)) / (dn - 1.0);
+        if (log_term < 700.0) {
+            term3 = std::exp(log_term);
+        } else {
+            return false;
+        }
     }
     double R = std::max({term1, term2, term3}) + 1.0;
-    if (!(R > 0.0) || R < 1.0) R = 1.0;
+    if (!std::isfinite(R) || R < 1.0) R = 1.0;
 
+    roots.resize(n);
     const double pi = std::acos(-1.0);
     for (int k = 0; k < n; ++k) {
-        double ang = 2.0 * pi * static_cast<double>(k) / static_cast<double>(n);
+        double ang = 2.0 * pi * (static_cast<double>(k) + 0.37) / static_cast<double>(n);
         roots[k] = R * Complex(std::cos(ang), std::sin(ang));
+        if (!is_finite_complex(roots[k])) return false;
     }
 
     const double tol = 1e-14;
@@ -129,15 +149,23 @@ inline void solve_aberth(int n, const Complex* a, const Complex& K,
             factored_f_and_fp(n, a, z, f, fp);
             Complex Pz = f + sgn * K * (z - S);
             Complex Ppz = fp + sgn * K;
+            if (!is_finite_complex(Pz) || !is_finite_complex(Ppz)) return false;
 
-            Complex w = (std::abs(Ppz) < 1e-290) ? Complex(0.0, 0.0) : (Pz / Ppz);
+            Complex w;
+            if (std::abs(Ppz) < 1e-290) {
+                if (std::abs(Pz) > 1e-12) return false;
+                w = Complex(0.0, 0.0);
+            } else {
+                w = Pz / Ppz;
+            }
+            if (!is_finite_complex(w)) return false;
 
             Complex sum_inv(0.0, 0.0);
             for (int j = 0; j < n; ++j) {
                 if (j == i) continue;
                 Complex diff = z - roots[j];
                 if (std::abs(diff) < 1e-14) {
-                    sum_inv += Complex(1.0e12, 0.0); // guard coalesced pair
+                    sum_inv += Complex(1.0e12, 0.0);
                 } else {
                     sum_inv += Complex(1.0, 0.0) / diff;
                 }
@@ -145,15 +173,27 @@ inline void solve_aberth(int n, const Complex* a, const Complex& K,
 
             Complex denom = Complex(1.0, 0.0) - w * sum_inv;
             Complex corr = (std::abs(denom) < 1e-290) ? w : (w / denom);
-            newroots[i] = z - corr;
-            maxcorr = std::max(maxcorr, std::abs(corr));
+            if (!is_finite_complex(corr)) return false;
+
+            Complex zn = z - corr;
+            if (!is_finite_complex(zn)) return false;
+
+            newroots[i] = zn;
+            double c_abs = std::abs(corr);
+            if (!std::isfinite(c_abs)) return false;
+            maxcorr = std::max(maxcorr, c_abs);
         }
         roots = std::move(newroots);
-        if (maxcorr < tol) return; // converged to machine precision
+        if (maxcorr < tol) {
+            for (int i = 0; i < n; ++i) {
+                if (!is_finite_complex(roots[i])) return false;
+            }
+            return true;
+        }
     }
-    // Best-effort roots returned even if the iteration limit was reached.
+    return false;
 }
 
-} // namespace ep
+}
 
-#endif // EP_SOLVER_HPP
+#endif

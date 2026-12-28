@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
@@ -13,7 +14,6 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -22,10 +22,10 @@ import javax.swing.SwingUtilities;
 /**
  * Persistent ProcessBuilder bridge client for `py_bridge/bridge_daemon.py`.
  *
- * Uses zero external JARs (JDK 17 stdlib only), includes a lightweight JSON
- * serializer/parser for the IPC schema in docs/CONTRACT.md, and coalesces
- * slider-driven `solve` requests (latest-wins) on a single background worker
- * thread so the Swing EDT is never blocked and stale requests never pile up.
+ * Uses zero external JARs (JDK 17 stdlib only), drains stderr continuously on
+ * a dedicated daemon thread, keeps stdin/stdout strictly on the worker thread,
+ * shuts down non-blockingly, serializes doubles with exact IEEE-754 round-trip
+ * precision, and strictly validates IPC JSON replies.
  */
 public final class BridgeClient implements AutoCloseable {
 
@@ -120,6 +120,7 @@ public final class BridgeClient implements AutoCloseable {
     private final BufferedWriter toPython;
     private final BufferedReader fromPython;
     private final Thread workerThread;
+    private final Thread stderrDrainThread;
 
     public BridgeClient() throws IOException {
         this(DEFAULT_PYTHON, DEFAULT_DAEMON, new File("."));
@@ -139,6 +140,13 @@ public final class BridgeClient implements AutoCloseable {
             new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)
         );
 
+        this.stderrDrainThread = new Thread(
+            () -> drainStream(process.getErrorStream()),
+            "ep-bridge-stderr"
+        );
+        this.stderrDrainThread.setDaemon(true);
+        this.stderrDrainThread.start();
+
         this.workerThread = new Thread(this::runWorker, "ep-bridge-worker");
         this.workerThread.setDaemon(true);
         this.workerThread.start();
@@ -148,8 +156,8 @@ public final class BridgeClient implements AutoCloseable {
         StringBuilder sb = new StringBuilder(160);
         sb.append("{\"cmd\":\"solve\",\"a\":");
         appendDoubleArray(sb, poles);
-        sb.append(",\"k_re\":").append(formatDouble(kRe));
-        sb.append(",\"k_im\":").append(formatDouble(kIm));
+        sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
+        sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
         sb.append(",\"method\":").append(method);
         sb.append('}');
 
@@ -157,7 +165,6 @@ public final class BridgeClient implements AutoCloseable {
             if (closing) {
                 return;
             }
-            // Latest-wins coalescing: overwrite any queued stale slider request.
             latestSolve = new PendingRequest("solve", sb.toString(), callback);
             lock.notifyAll();
         }
@@ -167,8 +174,8 @@ public final class BridgeClient implements AutoCloseable {
         StringBuilder sb = new StringBuilder(192);
         sb.append("{\"cmd\":\"sweep\",\"a\":");
         appendDoubleArray(sb, poles);
-        sb.append(",\"k_min\":").append(formatDouble(kMin));
-        sb.append(",\"k_max\":").append(formatDouble(kMax));
+        sb.append(",\"k_min\":").append(formatDouble(kMin, "k_min"));
+        sb.append(",\"k_max\":").append(formatDouble(kMax, "k_max"));
         sb.append(",\"steps\":").append(steps);
         sb.append(",\"method\":").append(method);
         sb.append('}');
@@ -182,9 +189,9 @@ public final class BridgeClient implements AutoCloseable {
         StringBuilder sb = new StringBuilder(224);
         sb.append("{\"cmd\":\"braid\",\"a\":");
         appendDoubleArray(sb, poles);
-        sb.append(",\"k_re\":").append(formatDouble(kRe));
-        sb.append(",\"k_im\":").append(formatDouble(kIm));
-        sb.append(",\"radius\":").append(formatDouble(radius));
+        sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
+        sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
+        sb.append(",\"radius\":").append(formatDouble(radius, "radius"));
         sb.append(",\"turns\":").append(turns);
         sb.append(",\"steps\":").append(steps);
         sb.append(",\"method\":").append(method);
@@ -211,32 +218,36 @@ public final class BridgeClient implements AutoCloseable {
     }
 
     private void runWorker() {
-        while (true) {
-            PendingRequest req;
-            synchronized (lock) {
-                while (actionQueue.isEmpty() && latestSolve == null && !closing) {
-                    try {
-                        lock.wait();
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
+        try {
+            while (true) {
+                PendingRequest req;
+                synchronized (lock) {
+                    while (actionQueue.isEmpty() && latestSolve == null && !closing) {
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (closing) {
                         return;
                     }
+                    if (!actionQueue.isEmpty()) {
+                        req = actionQueue.removeFirst();
+                    } else {
+                        req = latestSolve;
+                        latestSolve = null;
+                    }
                 }
-                if (closing && actionQueue.isEmpty() && latestSolve == null) {
-                    return;
-                }
-                if (!actionQueue.isEmpty()) {
-                    req = actionQueue.removeFirst();
-                } else {
-                    req = latestSolve;
-                    latestSolve = null;
-                }
-            }
 
-            Response resp = sendAndReceive(req.cmd, req.json);
-            if (req.callback != null) {
-                SwingUtilities.invokeLater(() -> req.callback.accept(resp));
+                Response resp = sendAndReceive(req.cmd, req.json);
+                if (req.callback != null) {
+                    SwingUtilities.invokeLater(() -> req.callback.accept(resp));
+                }
             }
+        } finally {
+            shutdownProcessOnWorker();
         }
     }
 
@@ -256,24 +267,7 @@ public final class BridgeClient implements AutoCloseable {
         }
     }
 
-    @Override
-    public void close() {
-        synchronized (lock) {
-            if (closing) {
-                return;
-            }
-            closing = true;
-            actionQueue.clear();
-            latestSolve = null;
-            lock.notifyAll();
-        }
-
-        try {
-            workerThread.join(1500);
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-        }
-
+    private void shutdownProcessOnWorker() {
         try {
             if (process.isAlive()) {
                 toPython.write("{\"cmd\":\"quit\"}\n");
@@ -303,96 +297,186 @@ public final class BridgeClient implements AutoCloseable {
         }
     }
 
+    private static void drainStream(InputStream errStream) {
+        byte[] buf = new byte[4096];
+        try (InputStream in = errStream) {
+            while (in.read(buf) != -1) {
+                // Continuously discard stderr to prevent pipe buffer deadlocks.
+            }
+        } catch (IOException ignored) {
+            // Stream closed on process exit.
+        }
+    }
+
+    @Override
+    public void close() {
+        synchronized (lock) {
+            if (closing) {
+                return;
+            }
+            closing = true;
+            actionQueue.clear();
+            latestSolve = null;
+            lock.notifyAll();
+        }
+        workerThread.interrupt();
+    }
+
     private static void appendDoubleArray(StringBuilder sb, double[] arr) {
+        if (arr == null || arr.length == 0) {
+            throw new IllegalArgumentException("Poles array must be non-empty");
+        }
         sb.append('[');
         for (int i = 0; i < arr.length; i++) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(formatDouble(arr[i]));
+            sb.append(formatDouble(arr[i], "a[" + i + "]"));
         }
         sb.append(']');
     }
 
-    private static String formatDouble(double value) {
+    private static String formatDouble(double value, String fieldName) {
         if (!Double.isFinite(value)) {
-            return "0.0";
+            throw new IllegalArgumentException("Non-finite value for " + fieldName + ": " + value);
         }
-        return String.format(Locale.ROOT, "%.15g", value);
+        return Double.toString(value);
     }
-
-    // -------------------------------------------------------------------------
-    // Lightweight JSON parser tailored to the bridge response schema
-    // -------------------------------------------------------------------------
 
     private static Response parseResponse(String fallbackCmd, String json) {
         JsonParser parser = new JsonParser(json);
         Object rootObj = parser.parseValue();
+        parser.expectEnd();
         if (!(rootObj instanceof Map<?, ?> rawMap)) {
             throw new IllegalArgumentException("Expected JSON object response");
         }
 
-        String status = asString(rawMap.get("status"), "error");
-        String cmd = asString(rawMap.get("cmd"), fallbackCmd);
-        String message = asString(rawMap.get("message"), "");
-        double latencyMs = asDouble(rawMap.get("latency_ms"), 0.0);
+        Object statusObj = rawMap.get("status");
+        if (!(statusObj instanceof String status) || (!"ok".equals(status) && !"error".equals(status))) {
+            throw new IllegalArgumentException("Missing or invalid 'status' field");
+        }
 
-        List<ComplexPoint> roots = parseComplexList(rawMap.get("roots"));
-        List<List<ComplexPoint>> trajectories = parseTrajectories(rawMap.get("trajectories"));
-        List<EpPoint> epPoints = parseEpPoints(rawMap.get("ep_points"));
+        String cmd = fallbackCmd;
+        Object cmdObj = rawMap.get("cmd");
+        if (cmdObj != null) {
+            if (!(cmdObj instanceof String s)) {
+                throw new IllegalArgumentException("Field 'cmd' must be a string");
+            }
+            cmd = s;
+        }
+
+        String message = "";
+        Object msgObj = rawMap.get("message");
+        if (msgObj != null) {
+            if (!(msgObj instanceof String s)) {
+                throw new IllegalArgumentException("Field 'message' must be a string");
+            }
+            message = s;
+        }
+
+        double latencyMs = 0.0;
+        if (rawMap.containsKey("latency_ms")) {
+            latencyMs = requireFiniteDouble(rawMap.get("latency_ms"), "latency_ms");
+        }
+
+        if (!"ok".equals(status)) {
+            return new Response(
+                status, cmd, message, latencyMs,
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyList()
+            );
+        }
+
+        List<ComplexPoint> roots = Collections.emptyList();
+        List<List<ComplexPoint>> trajectories = Collections.emptyList();
+        List<EpPoint> epPoints = Collections.emptyList();
+
+        if ("solve".equals(cmd)) {
+            if (!rawMap.containsKey("roots")) {
+                throw new IllegalArgumentException("Missing required 'roots' array in solve reply");
+            }
+            roots = parseComplexList(rawMap.get("roots"), "roots");
+        } else if ("sweep".equals(cmd) || "braid".equals(cmd)) {
+            if (!rawMap.containsKey("trajectories")) {
+                throw new IllegalArgumentException("Missing required 'trajectories' array in " + cmd + " reply");
+            }
+            trajectories = parseTrajectories(rawMap.get("trajectories"));
+        } else if ("find_ep".equals(cmd)) {
+            if (!rawMap.containsKey("ep_points")) {
+                throw new IllegalArgumentException("Missing required 'ep_points' array in find_ep reply");
+            }
+            epPoints = parseEpPoints(rawMap.get("ep_points"));
+        }
 
         return new Response(status, cmd, message, latencyMs, roots, trajectories, epPoints);
     }
 
-    private static List<ComplexPoint> parseComplexList(Object obj) {
+    private static List<ComplexPoint> parseComplexList(Object obj, String fieldName) {
         if (!(obj instanceof List<?> list)) {
-            return Collections.emptyList();
+            throw new IllegalArgumentException("Field '" + fieldName + "' must be an array");
         }
         List<ComplexPoint> out = new ArrayList<>(list.size());
-        for (Object item : list) {
-            if (item instanceof List<?> pair && pair.size() >= 2) {
-                out.add(new ComplexPoint(asDouble(pair.get(0), 0.0), asDouble(pair.get(1), 0.0)));
+        for (int i = 0; i < list.size(); i++) {
+            Object item = list.get(i);
+            if (!(item instanceof List<?> pair) || pair.size() < 2) {
+                throw new IllegalArgumentException(
+                    "Invalid complex coordinate at " + fieldName + "[" + i + "]"
+                );
             }
+            double re = requireFiniteDouble(pair.get(0), fieldName + "[" + i + "][0]");
+            double im = requireFiniteDouble(pair.get(1), fieldName + "[" + i + "][1]");
+            out.add(new ComplexPoint(re, im));
         }
         return out;
     }
 
     private static List<List<ComplexPoint>> parseTrajectories(Object obj) {
         if (!(obj instanceof List<?> branches)) {
-            return Collections.emptyList();
+            throw new IllegalArgumentException("Field 'trajectories' must be an array");
         }
         List<List<ComplexPoint>> out = new ArrayList<>(branches.size());
-        for (Object branchObj : branches) {
-            out.add(parseComplexList(branchObj));
+        for (int i = 0; i < branches.size(); i++) {
+            out.add(parseComplexList(branches.get(i), "trajectories[" + i + "]"));
         }
         return out;
     }
 
     private static List<EpPoint> parseEpPoints(Object obj) {
         if (!(obj instanceof List<?> list)) {
-            return Collections.emptyList();
+            throw new IllegalArgumentException("Field 'ep_points' must be an array");
         }
         List<EpPoint> out = new ArrayList<>(list.size());
-        for (Object item : list) {
-            if (item instanceof Map<?, ?> m) {
-                out.add(new EpPoint(
-                    asDouble(m.get("k"), 0.0),
-                    asDouble(m.get("k_im"), 0.0),
-                    asDouble(m.get("re"), 0.0),
-                    asDouble(m.get("im"), 0.0),
-                    (int) Math.round(asDouble(m.get("order"), 2.0))
-                ));
+        for (int i = 0; i < list.size(); i++) {
+            Object item = list.get(i);
+            if (!(item instanceof Map<?, ?> m)) {
+                throw new IllegalArgumentException("Invalid EP object at ep_points[" + i + "]");
             }
+            double k = requireFiniteDouble(m.get("k"), "ep_points[" + i + "].k");
+            double kIm = m.containsKey("k_im")
+                ? requireFiniteDouble(m.get("k_im"), "ep_points[" + i + "].k_im")
+                : 0.0;
+            double re = requireFiniteDouble(m.get("re"), "ep_points[" + i + "].re");
+            double im = requireFiniteDouble(m.get("im"), "ep_points[" + i + "].im");
+            double orderVal = requireFiniteDouble(m.get("order"), "ep_points[" + i + "].order");
+            int order = (int) Math.round(orderVal);
+            if (order < 2 || Math.abs(orderVal - order) > 1e-9) {
+                throw new IllegalArgumentException("Invalid EP order at ep_points[" + i + "]: " + orderVal);
+            }
+            out.add(new EpPoint(k, kIm, re, im, order));
         }
         return out;
     }
 
-    private static String asString(Object obj, String def) {
-        return obj instanceof String s ? s : def;
-    }
-
-    private static double asDouble(Object obj, double def) {
-        return obj instanceof Number n ? n.doubleValue() : def;
+    private static double requireFiniteDouble(Object obj, String fieldName) {
+        if (!(obj instanceof Number n)) {
+            throw new IllegalArgumentException("Expected numeric value for " + fieldName);
+        }
+        double val = n.doubleValue();
+        if (!Double.isFinite(val)) {
+            throw new IllegalArgumentException("Non-finite numeric value for " + fieldName);
+        }
+        return val;
     }
 
     private static final class JsonParser {
@@ -433,8 +517,15 @@ public final class BridgeClient implements AutoCloseable {
             return parseNumber();
         }
 
+        void expectEnd() {
+            skipWhitespace();
+            if (idx != s.length()) {
+                throw new IllegalArgumentException("Trailing characters at index " + idx);
+            }
+        }
+
         private Map<String, Object> parseObject() {
-            idx++; // '{'
+            idx++;
             Map<String, Object> map = new LinkedHashMap<>();
             skipWhitespace();
             if (peek('}')) {
@@ -458,7 +549,7 @@ public final class BridgeClient implements AutoCloseable {
         }
 
         private List<Object> parseArray() {
-            idx++; // '['
+            idx++;
             List<Object> list = new ArrayList<>();
             skipWhitespace();
             if (peek(']')) {
@@ -530,8 +621,15 @@ public final class BridgeClient implements AutoCloseable {
                     break;
                 }
             }
+            if (idx == start) {
+                throw new IllegalArgumentException("Expected number at index " + idx);
+            }
             String token = s.substring(start, idx);
-            return Double.parseDouble(token);
+            double value = Double.parseDouble(token);
+            if (!Double.isFinite(value)) {
+                throw new IllegalArgumentException("Non-finite number in JSON: " + token);
+            }
+            return value;
         }
 
         private void skipWhitespace() {

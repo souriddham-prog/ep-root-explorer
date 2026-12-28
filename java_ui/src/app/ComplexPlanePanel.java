@@ -29,6 +29,10 @@ import javax.swing.JPanel;
 public final class ComplexPlanePanel extends JPanel {
 
     private static final long serialVersionUID = 1L;
+    private static final int MAX_TICKS = 256;
+    private static final double MAX_ABS_COORD = 1.0e12;
+    private static final double MIN_PIXELS_PER_UNIT = 1.0e-6;
+    private static final double MAX_PIXELS_PER_UNIT = 1.0e6;
 
     private static final Color BG_COLOR = new Color(20, 24, 33);
     private static final Color GRID_COLOR = new Color(42, 49, 64);
@@ -149,7 +153,7 @@ public final class ComplexPlanePanel extends JPanel {
         double maxIm = Double.NEGATIVE_INFINITY;
 
         for (double p : poles) {
-            if (Double.isFinite(p)) {
+            if (Double.isFinite(p) && Math.abs(p) <= MAX_ABS_COORD) {
                 minRe = Math.min(minRe, p);
                 maxRe = Math.max(maxRe, p);
                 minIm = Math.min(minIm, 0.0);
@@ -157,7 +161,8 @@ public final class ComplexPlanePanel extends JPanel {
             }
         }
         for (BridgeClient.ComplexPoint r : currentRoots) {
-            if (Double.isFinite(r.re) && Double.isFinite(r.im)) {
+            if (Double.isFinite(r.re) && Double.isFinite(r.im)
+                    && Math.abs(r.re) <= MAX_ABS_COORD && Math.abs(r.im) <= MAX_ABS_COORD) {
                 minRe = Math.min(minRe, r.re);
                 maxRe = Math.max(maxRe, r.re);
                 minIm = Math.min(minIm, r.im);
@@ -166,7 +171,8 @@ public final class ComplexPlanePanel extends JPanel {
         }
         for (List<BridgeClient.ComplexPoint> branch : trajectories) {
             for (BridgeClient.ComplexPoint pt : branch) {
-                if (Double.isFinite(pt.re) && Double.isFinite(pt.im)) {
+                if (Double.isFinite(pt.re) && Double.isFinite(pt.im)
+                        && Math.abs(pt.re) <= MAX_ABS_COORD && Math.abs(pt.im) <= MAX_ABS_COORD) {
                     minRe = Math.min(minRe, pt.re);
                     maxRe = Math.max(maxRe, pt.re);
                     minIm = Math.min(minIm, pt.im);
@@ -175,7 +181,8 @@ public final class ComplexPlanePanel extends JPanel {
             }
         }
         for (BridgeClient.EpPoint ep : epPoints) {
-            if (Double.isFinite(ep.re) && Double.isFinite(ep.im)) {
+            if (Double.isFinite(ep.re) && Double.isFinite(ep.im)
+                    && Math.abs(ep.re) <= MAX_ABS_COORD && Math.abs(ep.im) <= MAX_ABS_COORD) {
                 minRe = Math.min(minRe, ep.re);
                 maxRe = Math.max(maxRe, ep.re);
                 minIm = Math.min(minIm, ep.im);
@@ -183,7 +190,8 @@ public final class ComplexPlanePanel extends JPanel {
             }
         }
 
-        if (!Double.isFinite(minRe)) {
+        if (!Double.isFinite(minRe) || !Double.isFinite(maxRe)
+                || !Double.isFinite(minIm) || !Double.isFinite(maxIm)) {
             centerRe = 0.0;
             centerIm = 0.0;
             pixelsPerUnit = 60.0;
@@ -193,12 +201,21 @@ public final class ComplexPlanePanel extends JPanel {
 
         double spanRe = Math.max(1.0, maxRe - minRe);
         double spanIm = Math.max(1.0, maxIm - minIm);
-        centerRe = 0.5 * (minRe + maxRe);
-        centerIm = 0.5 * (minIm + maxIm);
+        double nextCenterRe = 0.5 * (minRe + maxRe);
+        double nextCenterIm = 0.5 * (minIm + maxIm);
 
         double w = Math.max(100, getWidth() - 80);
         double h = Math.max(100, getHeight() - 80);
-        pixelsPerUnit = Math.max(0.5, Math.min(w / (spanRe * 1.25), h / (spanIm * 1.25)));
+        double nextScale = Math.min(w / (spanRe * 1.25), h / (spanIm * 1.25));
+        if (!Double.isFinite(nextCenterRe) || !Double.isFinite(nextCenterIm) || !Double.isFinite(nextScale)) {
+            centerRe = 0.0;
+            centerIm = 0.0;
+            pixelsPerUnit = 60.0;
+        } else {
+            centerRe = nextCenterRe;
+            centerIm = nextCenterIm;
+            pixelsPerUnit = Math.max(MIN_PIXELS_PER_UNIT, Math.min(MAX_PIXELS_PER_UNIT, nextScale));
+        }
         repaint();
     }
 
@@ -244,21 +261,40 @@ public final class ComplexPlanePanel extends JPanel {
         double maxRe = screenToRe(w);
         double minIm = screenToIm(h);
         double maxIm = screenToIm(0);
+        if (!Double.isFinite(minRe) || !Double.isFinite(maxRe)
+                || !Double.isFinite(minIm) || !Double.isFinite(maxIm)) {
+            return;
+        }
 
         double step = niceStep(Math.max(maxRe - minRe, maxIm - minIm) / 8.0);
+        if (!(step > 0.0) || !Double.isFinite(step)) {
+            return;
+        }
         g2.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
 
         g2.setStroke(new BasicStroke(1.0f));
         g2.setColor(GRID_COLOR);
         double startX = Math.floor(minRe / step) * step;
-        for (double x = startX; x <= maxRe; x += step) {
+        int ticks = 0;
+        for (double x = startX; x <= maxRe && ticks < MAX_TICKS; ticks++) {
             double sx = reToScreen(x);
             g2.draw(new Line2D.Double(sx, 0, sx, h));
+            double next = x + step;
+            if (!(next > x) || !Double.isFinite(next)) {
+                break;
+            }
+            x = next;
         }
         double startY = Math.floor(minIm / step) * step;
-        for (double y = startY; y <= maxIm; y += step) {
+        ticks = 0;
+        for (double y = startY; y <= maxIm && ticks < MAX_TICKS; ticks++) {
             double sy = imToScreen(y);
             g2.draw(new Line2D.Double(0, sy, w, sy));
+            double next = y + step;
+            if (!(next > y) || !Double.isFinite(next)) {
+                break;
+            }
+            y = next;
         }
 
         g2.setColor(AXIS_COLOR);
@@ -274,24 +310,34 @@ public final class ComplexPlanePanel extends JPanel {
 
         g2.setColor(LABEL_COLOR);
         double labelY = Math.min(h - 6, Math.max(14, axY + 14));
-        for (double x = startX; x <= maxRe; x += step) {
-            if (Math.abs(x) < step * 1e-6) {
-                continue;
+        ticks = 0;
+        for (double x = startX; x <= maxRe && ticks < MAX_TICKS; ticks++) {
+            if (Math.abs(x) >= step * 1e-6) {
+                double sx = reToScreen(x);
+                if (sx > 12 && sx < w - 30) {
+                    g2.drawString(formatTick(x), (float) sx + 3, (float) labelY);
+                }
             }
-            double sx = reToScreen(x);
-            if (sx > 12 && sx < w - 30) {
-                g2.drawString(formatTick(x), (float) sx + 3, (float) labelY);
+            double next = x + step;
+            if (!(next > x) || !Double.isFinite(next)) {
+                break;
             }
+            x = next;
         }
         double labelX = Math.min(w - 48, Math.max(6, axX + 5));
-        for (double y = startY; y <= maxIm; y += step) {
-            if (Math.abs(y) < step * 1e-6) {
-                continue;
+        ticks = 0;
+        for (double y = startY; y <= maxIm && ticks < MAX_TICKS; ticks++) {
+            if (Math.abs(y) >= step * 1e-6) {
+                double sy = imToScreen(y);
+                if (sy > 12 && sy < h - 8) {
+                    g2.drawString(formatTick(y) + "i", (float) labelX, (float) sy - 3);
+                }
             }
-            double sy = imToScreen(y);
-            if (sy > 12 && sy < h - 8) {
-                g2.drawString(formatTick(y) + "i", (float) labelX, (float) sy - 3);
+            double next = y + step;
+            if (!(next > y) || !Double.isFinite(next)) {
+                break;
             }
+            y = next;
         }
     }
 
