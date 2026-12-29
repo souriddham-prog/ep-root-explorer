@@ -8,12 +8,14 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Point;
 import java.awt.RenderingHints;
+import java.awt.Stroke;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Rectangle2D;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -43,6 +45,9 @@ public final class ComplexPlanePanel extends JPanel {
     private static final Color ROOT_COLOR = new Color(255, 220, 90);
     private static final Color EP2_COLOR = new Color(255, 110, 95);
     private static final Color EP3_COLOR = new Color(255, 80, 220);
+    private static final Color RHP_SHADE_COLOR = new Color(255, 60, 60, 25);
+    private static final Color RHP_LABEL_COLOR = new Color(255, 120, 120, 195);
+    private static final Color DAMPING_RAY_COLOR = new Color(110, 215, 255, 140);
 
     private static final Color[] BRANCH_PALETTE = {
         new Color(92, 184, 255),
@@ -63,6 +68,7 @@ public final class ComplexPlanePanel extends JPanel {
     private double centerRe = 0.0;
     private double centerIm = 0.0;
     private double pixelsPerUnit = 60.0;
+    private boolean controlMode;
     private Point lastDragPoint;
 
     public ComplexPlanePanel() {
@@ -118,6 +124,15 @@ public final class ComplexPlanePanel extends JPanel {
         addMouseListener(mouse);
         addMouseMotionListener(mouse);
         addMouseWheelListener(mouse);
+    }
+
+    public void setControlMode(boolean controlMode) {
+        this.controlMode = controlMode;
+        repaint();
+    }
+
+    public boolean isControlMode() {
+        return controlMode;
     }
 
     public void setPoles(double[] poles) {
@@ -244,6 +259,9 @@ public final class ComplexPlanePanel extends JPanel {
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
 
             drawGridAndAxes(g2);
+            if (controlMode) {
+                drawControlOverlay(g2);
+            }
             drawTrajectories(g2);
             drawPolesAndZero(g2);
             drawEpMarkers(g2);
@@ -251,6 +269,55 @@ public final class ComplexPlanePanel extends JPanel {
             drawLegend(g2);
         } finally {
             g2.dispose();
+        }
+    }
+
+    private void drawControlOverlay(Graphics2D g2) {
+        int w = getWidth();
+        int h = getHeight();
+        double ox = reToScreen(0.0);
+        double oy = imToScreen(0.0);
+        if (!Double.isFinite(ox) || !Double.isFinite(oy)) {
+            return;
+        }
+
+        if (ox < w) {
+            double shadeX = Math.max(0.0, ox);
+            g2.setColor(RHP_SHADE_COLOR);
+            g2.fill(new Rectangle2D.Double(shadeX, 0.0, w - shadeX, h));
+
+            g2.setFont(new Font(Font.MONOSPACED, Font.BOLD, 12));
+            g2.setColor(RHP_LABEL_COLOR);
+            double labelX = Math.max(shadeX + 10.0, Math.min(w - 132.0, shadeX + 12.0));
+            if (labelX + 110.0 < w) {
+                g2.drawString("UNSTABLE (RHP)", (float) labelX, 24.0f);
+            }
+        }
+
+        double maxSpan = Math.max(
+            Math.hypot(ox, oy),
+            Math.hypot(ox, h - oy)
+        ) + 20.0;
+        if (!Double.isFinite(maxSpan) || maxSpan <= 0.0) {
+            return;
+        }
+
+        Stroke prev = g2.getStroke();
+        g2.setColor(DAMPING_RAY_COLOR);
+        g2.setStroke(new BasicStroke(
+            1.3f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER,
+            10.0f, new float[] {6.0f, 5.0f}, 0.0f
+        ));
+        double diag = maxSpan / Math.sqrt(2.0);
+        g2.draw(new Line2D.Double(ox, oy, ox - diag, oy - diag));
+        g2.draw(new Line2D.Double(ox, oy, ox - diag, oy + diag));
+        g2.setStroke(prev);
+
+        double rayLabelX = ox - 92.0;
+        double rayLabelY = oy - 96.0;
+        if (rayLabelX > 8.0 && rayLabelX < w - 72.0 && rayLabelY > 18.0 && rayLabelY < h - 8.0) {
+            g2.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+            g2.drawString("\u03B6 = 0.707", (float) rayLabelX, (float) rayLabelY);
         }
     }
 

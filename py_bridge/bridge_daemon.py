@@ -10,8 +10,13 @@ with `flush=True`.
 
 Supported commands:
     solve   : {"cmd":"solve","a":[...],"k_re":...,"k_im":...,"method":1}
+              Optional step response: "step_response":true,"include_zero":false,
+              "num_samples":250 (time-domain output is for real K only).
+    step_response: {"cmd":"step_response","a":[...],"k_re":...,
+                    "include_zero":false,"num_samples":250,"t_max_override":0.0}
     sweep   : {"cmd":"sweep","a":[...],"k_min":-10.0,"k_max":10.0,"steps":400,"method":1}
     braid   : {"cmd":"braid","a":[...],"k_re":...,"k_im":...,"radius":0.5,"turns":3,"steps":600,"method":1}
+              If omitted, turns defaults to 1 (one full 2*pi turn).
     find_ep : {"cmd":"find_ep","a":[...]}
     quit    : {"cmd":"quit"}
 """
@@ -28,6 +33,7 @@ if _REPO_ROOT not in sys.path:
 
 from py_bridge.engine_wrapper import (  # noqa: E402
     SOLVER_ABERTH,
+    compute_step_response,
     find_ep2_exact,
     find_ep3_analytic,
     solve_single,
@@ -56,6 +62,13 @@ def _parse_method(req):
     return method
 
 
+def _parse_bool(req, field, default=False):
+    value = req.get(field, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"Field '{field}' must be a boolean")
+    return value
+
+
 def _complex_list(arr):
     return [[float(z.real), float(z.imag)] for z in arr]
 
@@ -74,17 +87,48 @@ def _handle_solve(req):
     k_re = float(req.get("k_re", 0.0))
     k_im = float(req.get("k_im", 0.0))
     method = _parse_method(req)
+    with_step_response = _parse_bool(req, "step_response")
 
     t0 = time.perf_counter()
     roots = solve_single(a, complex(k_re, k_im), method=method)
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-
-    return {
+    response = {
         "status": "ok",
         "cmd": "solve",
         "k_re": k_re,
         "k_im": k_im,
         "roots": _complex_list(roots),
+    }
+    if with_step_response and k_im == 0.0:
+        include_zero = _parse_bool(req, "include_zero")
+        num_samples = int(req.get("num_samples", 250))
+        response["time_domain"] = compute_step_response(
+            a, k_re, include_zero=include_zero, num_samples=num_samples
+        )
+    response["latency_ms"] = (time.perf_counter() - t0) * 1000.0
+
+    return response
+
+
+def _handle_step_response(req):
+    a = _parse_poles(req)
+    k_re = float(req.get("k_re", 0.0))
+    include_zero = _parse_bool(req, "include_zero")
+    num_samples = int(req.get("num_samples", 250))
+    t_max_override = float(req.get("t_max_override", 0.0))
+
+    t0 = time.perf_counter()
+    time_domain = compute_step_response(
+        a,
+        k_re,
+        include_zero=include_zero,
+        num_samples=num_samples,
+        t_max_override=t_max_override,
+    )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "status": "ok",
+        "cmd": "step_response",
+        "time_domain": time_domain,
         "latency_ms": latency_ms,
     }
 
@@ -109,6 +153,7 @@ def _handle_sweep(req):
 
 
 def _handle_braid(req):
+    """Sweep the complex-coupling braid; omitted ``turns`` defaults to 1 (2*pi)."""
     a = _parse_poles(req)
     k_re = float(req.get("k_re", 0.0))
     k_im = float(req.get("k_im", 0.0))
@@ -188,6 +233,8 @@ def _dispatch(req):
     cmd = req.get("cmd")
     if cmd == "solve":
         return _handle_solve(req), False
+    if cmd == "step_response":
+        return _handle_step_response(req), False
     if cmd == "sweep":
         return _handle_sweep(req), False
     if cmd == "braid":

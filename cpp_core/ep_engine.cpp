@@ -1,6 +1,7 @@
 ﻿#include "solver.hpp"
 #include "tracker.hpp"
 #include "ep_hunter.hpp"
+#include "control_sim.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -148,6 +149,21 @@ EP_API int ep_find_ep3_analytic(
             return -2;
         }
         return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+EP_API int ep_compute_step_response(
+    int n, const double* a, double k_re,
+    int include_zero, int num_samples, double t_max_override,
+    double* out_t, double* out_y, double* out_metrics
+) {
+    try {
+        return ep::compute_step_response(
+            n, a, k_re, include_zero, num_samples, t_max_override,
+            out_t, out_y, out_metrics
+        );
     } catch (...) {
         return -1;
     }

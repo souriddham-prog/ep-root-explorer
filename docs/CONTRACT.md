@@ -62,6 +62,17 @@ EP_API int ep_find_ep3_analytic(
     double* out_a2, double* out_k_ep3, double* out_x_ep3
 );
 
+// v2.0: Real-K closed-loop step response
+// out_t, out_y: length num_samples each; out_metrics: length 5
+// out_metrics order: stable (0 or 1), zeta, overshoot_pct,
+//                    settling_time, t_max; unavailable metrics use a negative value.
+EP_API int ep_compute_step_response(
+  int n, const double* a,
+  double k_re, int include_zero, int num_samples,
+  double t_max_override,
+  double* out_t, double* out_y, double* out_metrics
+);
+
 ## 3. Java <-> Python IPC Schema (line-delimited JSON)
 
 **Transport:** Java `ProcessBuilder` launches `python -u py_bridge/bridge_daemon.py` once; single-line UTF-8 JSON requests flow Java→Python via stdin, responses flow Python→Java via stdout (flushed after every line).
@@ -70,9 +81,10 @@ EP_API int ep_find_ep3_analytic(
 
 | Command | Request Keys |
 |---------|-------------|
-| `solve` | `{"cmd":"solve","a":[...],"k_re":<float>,"k_im":<float>,"method":<0\|1>}` |
+| `solve` | `{"cmd":"solve","a":[...],"k_re":<float>,"k_im":<float>,"method":<0\|1>,"step_response":<bool>,"include_zero":<bool>,"num_samples":<int>}` (step-response options are optional; defaults: `false`, `false`, `250`) |
+| `step_response` | `{"cmd":"step_response","a":[...],"k_re":<float>,"include_zero":<bool>,"num_samples":<int>,"t_max_override":<float>}` (`include_zero=false`, `num_samples=250`, and `t_max_override=0.0` by default) |
 | `sweep` | `{"cmd":"sweep","a":[...],"k_min":<float>,"k_max":<float>,"steps":<int>,"method":<0\|1>}` |
-| `braid` | `{"cmd":"braid","a":[...],"k_re":<float>,"k_im":<float>,"radius":<float>,"turns":<int>,"steps":<int>,"method":<0\|1>}` |
+| `braid` | `{"cmd":"braid","a":[...],"k_re":<float>,"k_im":<float>,"radius":<float>,"turns":<int>,"steps":<int>,"method":<0\|1>}` (`turns` is optional and defaults to `1`, one full `2*pi` turn) |
 | `find_ep` | `{"cmd":"find_ep","a":[...]}` |
 | `quit` | `{"cmd":"quit"}` |
 
@@ -80,7 +92,8 @@ EP_API int ep_find_ep3_analytic(
 
 | Command | Response Keys |
 |---------|-------------|
-| `solve` | `{"status":"ok","cmd":"solve","k_re":<float>,"k_im":<float>,"roots":[[re,im],...],"latency_ms":<float>}` |
+| `solve` | `{"status":"ok","cmd":"solve","k_re":<float>,"k_im":<float>,"roots":[[re,im],...],"time_domain":<time-domain object, optional>,"latency_ms":<float>}` (`time_domain` is present only when requested and `k_im` is `0.0`) |
+| `step_response` | `{"status":"ok","cmd":"step_response","time_domain":<time-domain object>,"latency_ms":<float>}` |
 | `sweep` | `{"status":"ok","cmd":"sweep","trajectories":[[[re,im],...],...],"latency_ms":<float>}` |
 | `braid` | `{"status":"ok","cmd":"braid","trajectories":[[[re,im],...],...],"latency_ms":<float>}` |
 | `find_ep` | `{"status":"ok","cmd":"find_ep","ep_points":[{"k":<float>,"k_im":<float>,"re":<float>,"im":<float>,"order":<int>}],"latency_ms":<float>}` |
@@ -90,5 +103,7 @@ EP_API int ep_find_ep3_analytic(
 **ep_point fields:** `k` (real coupling), `k_im` (imag coupling), `re` (root real part), `im` (root imag part), `order` (EP multiplicity: 2 or 3).
 
 **Root / trajectory layout:** Complex points are `[re, im]` pairs. `trajectories` is a list of branches, each branch is a list of `[re, im]` points across sweep steps.
+
+**Time-domain object:** `{"stable":<bool>,"zeta":<float|null>,"overshoot_pct":<float|null>,"settling_time":<float|null>,"t_max":<float>,"t":[<float>,...],"y":[<float>,...]}`. Any negative native value for `zeta`, `overshoot_pct`, or `settling_time` is serialized as `null`; `t` and `y` contain `num_samples` samples. The standalone command returns this object under `time_domain`, as does an eligible `solve` response when requested.
 
 **Latency:** `latency_ms` is wall-clock solver time in milliseconds, included on every non-quit response.

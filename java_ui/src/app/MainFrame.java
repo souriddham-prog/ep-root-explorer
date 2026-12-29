@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -24,7 +25,9 @@ import javax.swing.JPanel;
 import javax.swing.JRadioButton;
 import javax.swing.JSlider;
 import javax.swing.JSpinner;
+import javax.swing.JSplitPane;
 import javax.swing.JTextField;
+import javax.swing.JToggleButton;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
@@ -44,11 +47,17 @@ public final class MainFrame extends JFrame {
         "n=2 [1, 3]",
         "n=3 [12, 13, 15]",
         "Exact EP3 [-17/7, -10/7, 18/7]",
+        "Control: 3-Pole Drone [-2, -3, -5]",
+        "Control: Unstable Plant -> EP3 [-17/7, -10/7, 18/7]",
+        "Control: Slow Plant [-0.1, -0.2, -4.0]",
         "Custom",
     };
+    private static final int PRESET_CUSTOM_INDEX = 6;
 
     private final transient BridgeClient bridge;
     private final ComplexPlanePanel canvas;
+    private final OscilloscopePanel oscilloscope;
+    private final JSplitPane splitPane;
 
     private final JComboBox<String> presetCombo;
     private final JTextField polesField;
@@ -58,6 +67,8 @@ public final class MainFrame extends JFrame {
     private final JSpinner imKSpinner;
     private final JRadioButton companionRadio;
     private final JRadioButton aberthRadio;
+    private final JToggleButton controlModeToggle;
+    private final JCheckBox includeZeroCheck;
     private final JSpinner radiusSpinner;
     private final JSpinner turnsSpinner;
     private final JLabel statusLabel;
@@ -71,6 +82,12 @@ public final class MainFrame extends JFrame {
         super("EP Root-Locus Explorer");
         this.bridge = bridge;
         this.canvas = new ComplexPlanePanel();
+        this.oscilloscope = new OscilloscopePanel();
+        this.splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, canvas, oscilloscope);
+        this.splitPane.setContinuousLayout(true);
+        this.splitPane.setResizeWeight(0.62);
+        this.splitPane.setDividerSize(0);
+        this.oscilloscope.setVisible(false);
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         setLayout(new BorderLayout(0, 0));
@@ -78,7 +95,7 @@ public final class MainFrame extends JFrame {
         presetCombo = new JComboBox<>(PRESETS);
         presetCombo.setSelectedIndex(1);
 
-        polesField = new JTextField("12, 13, 15", 22);
+        polesField = new JTextField("12, 13, 15", 20);
         JButton applyPolesBtn = new JButton("Apply");
 
         reKSlider = new JSlider(-10 * SLIDER_SCALE, 10 * SLIDER_SCALE, 0);
@@ -91,6 +108,10 @@ public final class MainFrame extends JFrame {
         ButtonGroup solverGroup = new ButtonGroup();
         solverGroup.add(companionRadio);
         solverGroup.add(aberthRadio);
+
+        controlModeToggle = new JToggleButton("Control Mode");
+        includeZeroCheck = new JCheckBox("Include Zero (z0)", true);
+        includeZeroCheck.setEnabled(false);
 
         radiusSpinner = new JSpinner(new SpinnerNumberModel(0.5, 0.01, 100.0, 0.1));
         turnsSpinner = new JSpinner(new SpinnerNumberModel(3, 1, 10, 1));
@@ -109,7 +130,7 @@ public final class MainFrame extends JFrame {
         );
 
         add(controls, BorderLayout.NORTH);
-        add(canvas, BorderLayout.CENTER);
+        add(splitPane, BorderLayout.CENTER);
         add(statusLabel, BorderLayout.SOUTH);
 
         wireEvents(applyPolesBtn, sweepBtn, braidBtn, findEpBtn, fitBtn);
@@ -125,7 +146,7 @@ public final class MainFrame extends JFrame {
         });
 
         pack();
-        setMinimumSize(new Dimension(920, 680));
+        setMinimumSize(new Dimension(960, 680));
         setLocationRelativeTo(null);
 
         canvas.setPoles(currentPoles);
@@ -175,7 +196,7 @@ public final class MainFrame extends JFrame {
         gc.gridy = 1;
         outer.add(row1, gc);
 
-        // Row 2: Mode buttons + braiding parameters
+        // Row 2: Mode buttons + braiding parameters + Control Mode
         JPanel row2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         radiusSpinner.setPreferredSize(new Dimension(64, 24));
         turnsSpinner.setPreferredSize(new Dimension(52, 24));
@@ -187,6 +208,9 @@ public final class MainFrame extends JFrame {
         row2.add(radiusSpinner);
         row2.add(new JLabel("turns:"));
         row2.add(turnsSpinner);
+        row2.add(new JLabel("   "));
+        row2.add(controlModeToggle);
+        row2.add(includeZeroCheck);
         gc.gridy = 2;
         outer.add(row2, gc);
 
@@ -259,10 +283,53 @@ public final class MainFrame extends JFrame {
             triggerSolve();
         });
 
+        controlModeToggle.addActionListener(e -> {
+            setControlModeEnabled(controlModeToggle.isSelected());
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+
+        includeZeroCheck.addActionListener(e -> {
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+
         sweepBtn.addActionListener(e -> triggerSweep());
         braidBtn.addActionListener(e -> triggerBraid());
         findEpBtn.addActionListener(e -> triggerFindEp());
         fitBtn.addActionListener(e -> canvas.autoFit());
+    }
+
+    private void setControlModeEnabled(boolean enabled) {
+        if (controlModeToggle.isSelected() != enabled) {
+            controlModeToggle.setSelected(enabled);
+        }
+        canvas.setControlMode(enabled);
+        includeZeroCheck.setEnabled(enabled);
+        imKSlider.setEnabled(!enabled);
+        imKSpinner.setEnabled(!enabled);
+
+        if (enabled) {
+            updatingControls = true;
+            imKSlider.setValue(0);
+            imKSpinner.setValue(0.0);
+            updatingControls = false;
+
+            if (!oscilloscope.isVisible()) {
+                oscilloscope.setVisible(true);
+                splitPane.setDividerSize(7);
+                if (getWidth() < 1180) {
+                    setSize(1240, Math.max(getHeight(), 700));
+                }
+                SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(0.58));
+            }
+        } else {
+            oscilloscope.clear();
+            oscilloscope.setVisible(false);
+            splitPane.setDividerSize(0);
+        }
+        splitPane.revalidate();
+        splitPane.repaint();
     }
 
     private void applyPreset(int idx) {
@@ -288,6 +355,30 @@ public final class MainFrame extends JFrame {
                 radiusSpinner.setValue(0.5);
                 turnsSpinner.setValue(3);
             }
+            case 3 -> {
+                currentPoles = new double[] {-2.0, -3.0, -5.0};
+                polesField.setText("-2, -3, -5");
+                setControlModeEnabled(true);
+                setK(-0.0804, 0.0);
+                radiusSpinner.setValue(0.3);
+                turnsSpinner.setValue(1);
+            }
+            case 4 -> {
+                currentPoles = new double[] {-17.0 / 7.0, -10.0 / 7.0, 18.0 / 7.0};
+                polesField.setText("-17/7, -10/7, 18/7");
+                setControlModeEnabled(true);
+                setK(-7.0, 0.0);
+                radiusSpinner.setValue(0.5);
+                turnsSpinner.setValue(3);
+            }
+            case 5 -> {
+                currentPoles = new double[] {-0.1, -0.2, -4.0};
+                polesField.setText("-0.1, -0.2, -4.0");
+                setControlModeEnabled(true);
+                setK(0.0, 0.0);
+                radiusSpinner.setValue(0.2);
+                turnsSpinner.setValue(1);
+            }
             default -> {
                 return;
             }
@@ -296,6 +387,7 @@ public final class MainFrame extends JFrame {
         lastEpSummary = "none";
         canvas.setPoles(currentPoles);
         canvas.clearOverlays();
+        oscilloscope.clear();
         triggerSolveAndOverlays();
     }
 
@@ -303,11 +395,12 @@ public final class MainFrame extends JFrame {
         try {
             double[] parsed = parsePolesText(polesField.getText());
             currentPoles = parsed;
-            presetCombo.setSelectedIndex(3);
+            presetCombo.setSelectedIndex(PRESET_CUSTOM_INDEX);
             stateEpoch.incrementAndGet();
             lastEpSummary = "none";
             canvas.setPoles(currentPoles);
             canvas.clearOverlays();
+            oscilloscope.clear();
             triggerSolveAndOverlays();
         } catch (IllegalArgumentException ex) {
             JOptionPane.showMessageDialog(
@@ -351,20 +444,29 @@ public final class MainFrame extends JFrame {
             return;
         }
         final long epoch = stateEpoch.get();
+        final boolean isControl = controlModeToggle.isSelected();
+        final boolean includeZero = includeZeroCheck.isSelected();
         double kRe = getKRe();
-        double kIm = getKIm();
+        double kIm = isControl ? 0.0 : getKIm();
         try {
-            bridge.solveAsync(currentPoles, kRe, kIm, selectedMethod(), resp -> {
-                if (epoch != stateEpoch.get()) {
-                    return;
+            bridge.solveAsync(
+                currentPoles, kRe, kIm, selectedMethod(),
+                isControl, includeZero,
+                resp -> {
+                    if (epoch != stateEpoch.get()) {
+                        return;
+                    }
+                    if (!resp.isOk()) {
+                        statusLabel.setText("Error (solve): " + resp.message);
+                        return;
+                    }
+                    canvas.setCurrentRoots(resp.roots);
+                    if (isControl) {
+                        oscilloscope.setTimeDomain(resp.timeDomain);
+                    }
+                    updateStatus(kRe, kIm, resp.latencyMs);
                 }
-                if (!resp.isOk()) {
-                    statusLabel.setText("Error (solve): " + resp.message);
-                    return;
-                }
-                canvas.setCurrentRoots(resp.roots);
-                updateStatus(kRe, kIm, resp.latencyMs);
-            });
+            );
         } catch (IllegalArgumentException ex) {
             statusLabel.setText("Error (solve): " + ex.getMessage());
         }

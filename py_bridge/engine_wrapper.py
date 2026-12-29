@@ -95,6 +95,25 @@ _lib.ep_find_ep3_analytic.argtypes = [
     ctypes.POINTER(ctypes.c_double),
 ]
 _lib.ep_find_ep3_analytic.restype = ctypes.c_int
+
+# --- ep_compute_step_response -----------------------------------------------
+try:
+    _lib.ep_compute_step_response.argtypes = [
+        ctypes.c_int,                     # n
+        ctypes.POINTER(ctypes.c_double),  # a
+        ctypes.c_double,                  # k_re
+        ctypes.c_int,                     # include_zero
+        ctypes.c_int,                     # num_samples
+        ctypes.c_double,                  # t_max_override
+        ctypes.POINTER(ctypes.c_double),  # out_t
+        ctypes.POINTER(ctypes.c_double),  # out_y
+        ctypes.POINTER(ctypes.c_double),  # out_metrics
+    ]
+    _lib.ep_compute_step_response.restype = ctypes.c_int
+except AttributeError:
+    # Keep older native libraries usable for all pre-v2.0 bridge commands.
+    _lib.ep_compute_step_response = None
+
 _RETURN_CODES = {
     0: "OK",
     -1: "INVALID_ARGS",
@@ -144,6 +163,59 @@ def find_ep3_analytic(a1, a3):
     )
     _check_ret("ep_find_ep3_analytic", ret)
     return float(out_a2.value), float(out_k.value), float(out_x.value)
+
+
+def compute_step_response(
+    a, k_re, include_zero=False, num_samples=250, t_max_override=0.0
+):
+    """Compute the real-coupling step response and its scalar metrics.
+
+    The native output metrics are ordered as stable, zeta, overshoot percent,
+    settling time, and t_max. Negative metric sentinels map to ``None`` for
+    zeta, overshoot percent, and settling time.
+    """
+    a_arr, n = _prepare_poles(a)
+    n_samples = int(num_samples)
+    if n_samples < 1:
+        raise ValueError("ep_compute_step_response: num_samples must be >= 1")
+    native_fn = _lib.ep_compute_step_response
+    if native_fn is None:
+        raise RuntimeError(
+            "ep_compute_step_response: native library does not export the v2.0 ABI"
+        )
+
+    out_t = np.zeros(n_samples, dtype=np.float64)
+    out_y = np.zeros(n_samples, dtype=np.float64)
+    out_metrics = np.zeros(5, dtype=np.float64)
+    ret = native_fn(
+        ctypes.c_int(n),
+        a_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.c_double(float(k_re)),
+        ctypes.c_int(bool(include_zero)),
+        ctypes.c_int(n_samples),
+        ctypes.c_double(float(t_max_override)),
+        out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_metrics.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    if ret != 0:
+        raise RuntimeError(
+            f"ep_compute_step_response: native function returned {ret}"
+        )
+
+    def _optional_metric(value):
+        value = float(value)
+        return None if value < 0.0 else value
+
+    return {
+        "stable": bool(out_metrics[0]),
+        "zeta": _optional_metric(out_metrics[1]),
+        "overshoot_pct": _optional_metric(out_metrics[2]),
+        "settling_time": _optional_metric(out_metrics[3]),
+        "t_max": float(out_metrics[4]),
+        "t": out_t.tolist(),
+        "y": out_y.tolist(),
+    }
 
 def _check_ret(fn_name, ret):
     if ret == 0:
