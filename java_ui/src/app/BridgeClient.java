@@ -58,6 +58,34 @@ public final class BridgeClient implements AutoCloseable {
         }
     }
 
+    public static final class TimeDomainResult {
+        public final boolean stable;
+        public final Double zeta;
+        public final Double overshootPct;
+        public final Double settlingTime;
+        public final double tMax;
+        public final double[] t;
+        public final double[] y;
+
+        public TimeDomainResult(
+            boolean stable,
+            Double zeta,
+            Double overshootPct,
+            Double settlingTime,
+            double tMax,
+            double[] t,
+            double[] y
+        ) {
+            this.stable = stable;
+            this.zeta = zeta;
+            this.overshootPct = overshootPct;
+            this.settlingTime = settlingTime;
+            this.tMax = tMax;
+            this.t = t;
+            this.y = y;
+        }
+    }
+
     public static final class Response {
         public final String status;
         public final String cmd;
@@ -66,6 +94,7 @@ public final class BridgeClient implements AutoCloseable {
         public final List<ComplexPoint> roots;
         public final List<List<ComplexPoint>> trajectories;
         public final List<EpPoint> epPoints;
+        public final TimeDomainResult timeDomain;
 
         public Response(
             String status,
@@ -76,6 +105,19 @@ public final class BridgeClient implements AutoCloseable {
             List<List<ComplexPoint>> trajectories,
             List<EpPoint> epPoints
         ) {
+            this(status, cmd, message, latencyMs, roots, trajectories, epPoints, null);
+        }
+
+        public Response(
+            String status,
+            String cmd,
+            String message,
+            double latencyMs,
+            List<ComplexPoint> roots,
+            List<List<ComplexPoint>> trajectories,
+            List<EpPoint> epPoints,
+            TimeDomainResult timeDomain
+        ) {
             this.status = status;
             this.cmd = cmd;
             this.message = message;
@@ -83,6 +125,7 @@ public final class BridgeClient implements AutoCloseable {
             this.roots = roots;
             this.trajectories = trajectories;
             this.epPoints = epPoints;
+            this.timeDomain = timeDomain;
         }
 
         public boolean isOk() {
@@ -153,12 +196,24 @@ public final class BridgeClient implements AutoCloseable {
     }
 
     public void solveAsync(double[] poles, double kRe, double kIm, int method, Consumer<Response> callback) {
-        StringBuilder sb = new StringBuilder(160);
+        solveAsync(poles, kRe, kIm, method, false, false, callback);
+    }
+
+    public void solveAsync(
+        double[] poles, double kRe, double kIm, int method,
+        boolean stepResponse, boolean includeZero,
+        Consumer<Response> callback
+    ) {
+        StringBuilder sb = new StringBuilder(192);
         sb.append("{\"cmd\":\"solve\",\"a\":");
         appendDoubleArray(sb, poles);
         sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
         sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
         sb.append(",\"method\":").append(method);
+        if (stepResponse) {
+            sb.append(",\"step_response\":true");
+            sb.append(",\"include_zero\":").append(includeZero);
+        }
         sb.append('}');
 
         synchronized (lock) {
@@ -391,12 +446,16 @@ public final class BridgeClient implements AutoCloseable {
         List<ComplexPoint> roots = Collections.emptyList();
         List<List<ComplexPoint>> trajectories = Collections.emptyList();
         List<EpPoint> epPoints = Collections.emptyList();
+        TimeDomainResult timeDomain = null;
 
         if ("solve".equals(cmd)) {
             if (!rawMap.containsKey("roots")) {
                 throw new IllegalArgumentException("Missing required 'roots' array in solve reply");
             }
             roots = parseComplexList(rawMap.get("roots"), "roots");
+            if (rawMap.containsKey("time_domain") && rawMap.get("time_domain") != null) {
+                timeDomain = parseTimeDomain(rawMap.get("time_domain"));
+            }
         } else if ("sweep".equals(cmd) || "braid".equals(cmd)) {
             if (!rawMap.containsKey("trajectories")) {
                 throw new IllegalArgumentException("Missing required 'trajectories' array in " + cmd + " reply");
@@ -409,7 +468,45 @@ public final class BridgeClient implements AutoCloseable {
             epPoints = parseEpPoints(rawMap.get("ep_points"));
         }
 
-        return new Response(status, cmd, message, latencyMs, roots, trajectories, epPoints);
+        return new Response(status, cmd, message, latencyMs, roots, trajectories, epPoints, timeDomain);
+    }
+
+    private static TimeDomainResult parseTimeDomain(Object obj) {
+        if (!(obj instanceof Map<?, ?> m)) {
+            throw new IllegalArgumentException("Field 'time_domain' must be an object");
+        }
+        Object stableObj = m.get("stable");
+        if (!(stableObj instanceof Boolean stable)) {
+            throw new IllegalArgumentException("Field 'time_domain.stable' must be a boolean");
+        }
+        Double zeta = parseNullableFiniteDouble(m.get("zeta"), "time_domain.zeta");
+        Double overshootPct = parseNullableFiniteDouble(m.get("overshoot_pct"), "time_domain.overshoot_pct");
+        Double settlingTime = parseNullableFiniteDouble(m.get("settling_time"), "time_domain.settling_time");
+        double tMax = requireFiniteDouble(m.get("t_max"), "time_domain.t_max");
+        double[] t = parseDoubleArray(m.get("t"), "time_domain.t");
+        double[] y = parseDoubleArray(m.get("y"), "time_domain.y");
+        if (t.length != y.length) {
+            throw new IllegalArgumentException("time_domain.t and time_domain.y lengths differ");
+        }
+        return new TimeDomainResult(stable, zeta, overshootPct, settlingTime, tMax, t, y);
+    }
+
+    private static Double parseNullableFiniteDouble(Object obj, String fieldName) {
+        if (obj == null) {
+            return null;
+        }
+        return requireFiniteDouble(obj, fieldName);
+    }
+
+    private static double[] parseDoubleArray(Object obj, String fieldName) {
+        if (!(obj instanceof List<?> list)) {
+            throw new IllegalArgumentException("Field '" + fieldName + "' must be an array");
+        }
+        double[] out = new double[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            out[i] = requireFiniteDouble(list.get(i), fieldName + "[" + i + "]");
+        }
+        return out;
     }
 
     private static List<ComplexPoint> parseComplexList(Object obj, String fieldName) {
