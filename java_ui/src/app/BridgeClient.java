@@ -15,6 +15,8 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import javax.swing.SwingUtilities;
@@ -66,6 +68,8 @@ public final class BridgeClient implements AutoCloseable {
         public final double tMax;
         public final double[] t;
         public final double[] y;
+        public final Double peakU;
+        public final Double saturatedPct;
 
         public TimeDomainResult(
             boolean stable,
@@ -76,6 +80,20 @@ public final class BridgeClient implements AutoCloseable {
             double[] t,
             double[] y
         ) {
+            this(stable, zeta, overshootPct, settlingTime, tMax, t, y, null, null);
+        }
+
+        public TimeDomainResult(
+            boolean stable,
+            Double zeta,
+            Double overshootPct,
+            Double settlingTime,
+            double tMax,
+            double[] t,
+            double[] y,
+            Double peakU,
+            Double saturatedPct
+        ) {
             this.stable = stable;
             this.zeta = zeta;
             this.overshootPct = overshootPct;
@@ -83,6 +101,78 @@ public final class BridgeClient implements AutoCloseable {
             this.tMax = tMax;
             this.t = t;
             this.y = y;
+            this.peakU = peakU;
+            this.saturatedPct = saturatedPct;
+        }
+    }
+
+    public static final class RobustnessResult {
+        public final Double mS;
+        public final Double tauCrit;
+        public final boolean delayIndependent;
+        public final Double omegaPc;
+        public final Double gainMargin;
+        public final boolean infiniteGainMargin;
+        public final Double maxPetermann;
+
+        public RobustnessResult(
+            Double mS,
+            Double tauCrit,
+            boolean delayIndependent,
+            Double omegaPc,
+            Double gainMargin,
+            boolean infiniteGainMargin,
+            Double maxPetermann
+        ) {
+            this.mS = mS;
+            this.tauCrit = tauCrit;
+            this.delayIndependent = delayIndependent;
+            this.omegaPc = omegaPc;
+            this.gainMargin = gainMargin;
+            this.infiniteGainMargin = infiniteGainMargin;
+            this.maxPetermann = maxPetermann;
+        }
+    }
+
+    public static final class EpnDesignResult {
+        public final int n;
+        public final double c;
+        public final double kEp;
+        public final double[] q;
+
+        public EpnDesignResult(int n, double c, double kEp, double[] q) {
+            this.n = n;
+            this.c = c;
+            this.kEp = kEp;
+            this.q = q;
+        }
+    }
+
+    public static final class PseudospectrumGrid {
+        public final int nx;
+        public final int ny;
+        public final double reMin;
+        public final double reMax;
+        public final double imMin;
+        public final double imMax;
+        public final double[] log10Res;
+
+        public PseudospectrumGrid(
+            int nx,
+            int ny,
+            double reMin,
+            double reMax,
+            double imMin,
+            double imMax,
+            double[] log10Res
+        ) {
+            this.nx = nx;
+            this.ny = ny;
+            this.reMin = reMin;
+            this.reMax = reMax;
+            this.imMin = imMin;
+            this.imMax = imMax;
+            this.log10Res = log10Res;
         }
     }
 
@@ -95,6 +185,9 @@ public final class BridgeClient implements AutoCloseable {
         public final List<List<ComplexPoint>> trajectories;
         public final List<EpPoint> epPoints;
         public final TimeDomainResult timeDomain;
+        public final RobustnessResult robustness;
+        public final EpnDesignResult epnDesign;
+        public final PseudospectrumGrid pseudospectrum;
 
         public Response(
             String status,
@@ -105,7 +198,7 @@ public final class BridgeClient implements AutoCloseable {
             List<List<ComplexPoint>> trajectories,
             List<EpPoint> epPoints
         ) {
-            this(status, cmd, message, latencyMs, roots, trajectories, epPoints, null);
+            this(status, cmd, message, latencyMs, roots, trajectories, epPoints, null, null, null, null);
         }
 
         public Response(
@@ -118,6 +211,22 @@ public final class BridgeClient implements AutoCloseable {
             List<EpPoint> epPoints,
             TimeDomainResult timeDomain
         ) {
+            this(status, cmd, message, latencyMs, roots, trajectories, epPoints, timeDomain, null, null, null);
+        }
+
+        public Response(
+            String status,
+            String cmd,
+            String message,
+            double latencyMs,
+            List<ComplexPoint> roots,
+            List<List<ComplexPoint>> trajectories,
+            List<EpPoint> epPoints,
+            TimeDomainResult timeDomain,
+            RobustnessResult robustness,
+            EpnDesignResult epnDesign,
+            PseudospectrumGrid pseudospectrum
+        ) {
             this.status = status;
             this.cmd = cmd;
             this.message = message;
@@ -126,6 +235,9 @@ public final class BridgeClient implements AutoCloseable {
             this.trajectories = trajectories;
             this.epPoints = epPoints;
             this.timeDomain = timeDomain;
+            this.robustness = robustness;
+            this.epnDesign = epnDesign;
+            this.pseudospectrum = pseudospectrum;
         }
 
         public boolean isOk() {
@@ -146,17 +258,20 @@ public final class BridgeClient implements AutoCloseable {
         final String cmd;
         final String json;
         final Consumer<Response> callback;
+        final CompletableFuture<Response> future;
 
-        PendingRequest(String cmd, String json, Consumer<Response> callback) {
+        PendingRequest(String cmd, String json, Consumer<Response> callback, CompletableFuture<Response> future) {
             this.cmd = cmd;
             this.json = json;
             this.callback = callback;
+            this.future = future;
         }
     }
 
     private final Object lock = new Object();
     private final Deque<PendingRequest> actionQueue = new ArrayDeque<>();
     private PendingRequest latestSolve;
+    private PendingRequest latestPseudospectrum;
     private boolean closing;
 
     private final Process process;
@@ -196,7 +311,7 @@ public final class BridgeClient implements AutoCloseable {
     }
 
     public void solveAsync(double[] poles, double kRe, double kIm, int method, Consumer<Response> callback) {
-        solveAsync(poles, kRe, kIm, method, false, false, callback);
+        solveAsync(poles, kRe, kIm, method, false, false, null, 0.0, 0.0, false, false, callback);
     }
 
     public void solveAsync(
@@ -204,31 +319,236 @@ public final class BridgeClient implements AutoCloseable {
         boolean stepResponse, boolean includeZero,
         Consumer<Response> callback
     ) {
-        StringBuilder sb = new StringBuilder(192);
-        sb.append("{\"cmd\":\"solve\",\"a\":");
-        appendDoubleArray(sb, poles);
-        sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
-        sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
-        sb.append(",\"method\":").append(method);
-        if (stepResponse) {
-            sb.append(",\"step_response\":true");
-            sb.append(",\"include_zero\":").append(includeZero);
-        }
-        sb.append('}');
+        solveAsync(poles, kRe, kIm, method, stepResponse, includeZero, null, 0.0, 0.0, false, false, callback);
+    }
 
+    public void solveAsync(
+        double[] poles,
+        double kRe,
+        double kIm,
+        int method,
+        boolean stepResponse,
+        boolean includeZero,
+        double[] q,
+        double tau,
+        double uMax,
+        boolean includeRobustness,
+        boolean resolveInputBits,
+        Consumer<Response> callback
+    ) {
+        String json = buildSolveJson(
+            poles, kRe, kIm, method, stepResponse, includeZero,
+            q, tau, uMax, includeRobustness, resolveInputBits
+        );
         synchronized (lock) {
             if (closing) {
                 return;
             }
-            latestSolve = new PendingRequest("solve", sb.toString(), callback);
+            latestSolve = new PendingRequest("solve", json, callback, null);
             lock.notifyAll();
+        }
+    }
+
+    public Response solveSync(double[] poles, double kRe, double kIm, int method) {
+        return solveSync(poles, kRe, kIm, method, false, false, null, 0.0, 0.0, false, false);
+    }
+
+    public Response solveSync(
+        double[] poles, double kRe, double kIm, int method,
+        boolean stepResponse, boolean includeZero
+    ) {
+        return solveSync(poles, kRe, kIm, method, stepResponse, includeZero, null, 0.0, 0.0, false, false);
+    }
+
+    public Response solveSync(
+        double[] poles,
+        double kRe,
+        double kIm,
+        int method,
+        boolean stepResponse,
+        boolean includeZero,
+        double[] q,
+        double tau,
+        double uMax,
+        boolean includeRobustness,
+        boolean resolveInputBits
+    ) {
+        String json = buildSolveJson(
+            poles, kRe, kIm, method, stepResponse, includeZero,
+            q, tau, uMax, includeRobustness, resolveInputBits
+        );
+        return executeSync("solve", json);
+    }
+
+    public void constructEpnAsync(double[] poles, Consumer<Response> callback) {
+        String json = buildConstructEpnJson(poles);
+        enqueueAction("construct_epn", json, callback);
+    }
+
+    public Response constructEpnSync(double[] poles) {
+        String json = buildConstructEpnJson(poles);
+        return executeSync("construct_epn", json);
+    }
+
+    public void pseudospectrumAsync(
+        double[] poles,
+        double[] q,
+        double kRe,
+        double kIm,
+        double reMin,
+        double reMax,
+        double imMin,
+        double imMax,
+        int nx,
+        int ny,
+        Consumer<Response> callback
+    ) {
+        String json = buildPseudospectrumJson(poles, q, kRe, kIm, reMin, reMax, imMin, imMax, nx, ny);
+        synchronized (lock) {
+            if (closing) {
+                return;
+            }
+            latestPseudospectrum = new PendingRequest("pseudospectrum", json, callback, null);
+            lock.notifyAll();
+        }
+    }
+
+    public Response pseudospectrumSync(
+        double[] poles,
+        double[] q,
+        double kRe,
+        double kIm,
+        double reMin,
+        double reMax,
+        double imMin,
+        double imMax,
+        int nx,
+        int ny
+    ) {
+        String json = buildPseudospectrumJson(poles, q, kRe, kIm, reMin, reMax, imMin, imMax, nx, ny);
+        return executeSync("pseudospectrum", json);
+    }
+
+    private static String buildSolveJson(
+        double[] poles,
+        double kRe,
+        double kIm,
+        int method,
+        boolean stepResponse,
+        boolean includeZero,
+        double[] q,
+        double tau,
+        double uMax,
+        boolean includeRobustness,
+        boolean resolveInputBits
+    ) {
+        if (!Double.isFinite(tau) || tau < 0.0) {
+            throw new IllegalArgumentException("Delay tau must be finite and >= 0: " + tau);
+        }
+        if (!Double.isFinite(uMax) || uMax < 0.0) {
+            throw new IllegalArgumentException("Actuator limit u_max must be finite and >= 0: " + uMax);
+        }
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"cmd\":\"solve\",\"a\":");
+        appendDoubleArray(sb, poles, "a");
+        sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
+        sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
+        sb.append(",\"method\":").append(method);
+        if (q != null && q.length > 0) {
+            validateMonicFeedback(q);
+            sb.append(",\"q\":");
+            appendDoubleArray(sb, q, "q");
+        }
+        if (tau > 0.0) {
+            sb.append(",\"tau\":").append(formatDouble(tau, "tau"));
+        }
+        if (uMax > 0.0) {
+            sb.append(",\"u_max\":").append(formatDouble(uMax, "u_max"));
+        }
+        if (stepResponse) {
+            sb.append(",\"step_response\":true");
+            sb.append(",\"include_zero\":").append(includeZero);
+        }
+        if (includeRobustness) {
+            sb.append(",\"include_robustness\":true");
+        }
+        if (resolveInputBits) {
+            sb.append(",\"resolve_input_bits\":true");
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String buildConstructEpnJson(double[] poles) {
+        if (poles == null || poles.length < 3 || poles.length > 64) {
+            throw new IllegalArgumentException("construct_epn requires 3 to 64 poles");
+        }
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{\"cmd\":\"construct_epn\",\"a\":");
+        appendDoubleArray(sb, poles, "a");
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String buildPseudospectrumJson(
+        double[] poles,
+        double[] q,
+        double kRe,
+        double kIm,
+        double reMin,
+        double reMax,
+        double imMin,
+        double imMax,
+        int nx,
+        int ny
+    ) {
+        if (nx < 2 || ny < 2) {
+            throw new IllegalArgumentException("Pseudospectrum grid requires nx >= 2 and ny >= 2");
+        }
+        if ((long) nx * (long) ny > 40000L) {
+            throw new IllegalArgumentException("Pseudospectrum grid exceeds IPC limit (nx * ny <= 40000)");
+        }
+        if (!Double.isFinite(reMin) || !Double.isFinite(reMax) || reMax <= reMin) {
+            throw new IllegalArgumentException("Invalid pseudospectrum real bounds");
+        }
+        if (!Double.isFinite(imMin) || !Double.isFinite(imMax) || imMax <= imMin) {
+            throw new IllegalArgumentException("Invalid pseudospectrum imag bounds");
+        }
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"cmd\":\"pseudospectrum\",\"a\":");
+        appendDoubleArray(sb, poles, "a");
+        if (q != null && q.length > 0) {
+            validateMonicFeedback(q);
+            sb.append(",\"q\":");
+            appendDoubleArray(sb, q, "q");
+        } else {
+            sb.append(",\"q\":null");
+        }
+        sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
+        sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
+        sb.append(",\"re_min\":").append(formatDouble(reMin, "re_min"));
+        sb.append(",\"re_max\":").append(formatDouble(reMax, "re_max"));
+        sb.append(",\"im_min\":").append(formatDouble(imMin, "im_min"));
+        sb.append(",\"im_max\":").append(formatDouble(imMax, "im_max"));
+        sb.append(",\"nx\":").append(nx);
+        sb.append(",\"ny\":").append(ny);
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static void validateMonicFeedback(double[] q) {
+        if (q.length < 2) {
+            throw new IllegalArgumentException("Feedback polynomial q must have at least 2 coefficients");
+        }
+        if (q[q.length - 1] != 1.0) {
+            throw new IllegalArgumentException("Feedback polynomial q must be monic (last coefficient == 1.0)");
         }
     }
 
     public void sweepAsync(double[] poles, double kMin, double kMax, int steps, int method, Consumer<Response> callback) {
         StringBuilder sb = new StringBuilder(192);
         sb.append("{\"cmd\":\"sweep\",\"a\":");
-        appendDoubleArray(sb, poles);
+        appendDoubleArray(sb, poles, "a");
         sb.append(",\"k_min\":").append(formatDouble(kMin, "k_min"));
         sb.append(",\"k_max\":").append(formatDouble(kMax, "k_max"));
         sb.append(",\"steps\":").append(steps);
@@ -243,7 +563,7 @@ public final class BridgeClient implements AutoCloseable {
     ) {
         StringBuilder sb = new StringBuilder(224);
         sb.append("{\"cmd\":\"braid\",\"a\":");
-        appendDoubleArray(sb, poles);
+        appendDoubleArray(sb, poles, "a");
         sb.append(",\"k_re\":").append(formatDouble(kRe, "k_re"));
         sb.append(",\"k_im\":").append(formatDouble(kIm, "k_im"));
         sb.append(",\"radius\":").append(formatDouble(radius, "radius"));
@@ -255,9 +575,18 @@ public final class BridgeClient implements AutoCloseable {
     }
 
     public void findEpAsync(double[] poles, Consumer<Response> callback) {
-        StringBuilder sb = new StringBuilder(128);
+        findEpAsync(poles, null, callback);
+    }
+
+    public void findEpAsync(double[] poles, double[] q, Consumer<Response> callback) {
+        StringBuilder sb = new StringBuilder(160);
         sb.append("{\"cmd\":\"find_ep\",\"a\":");
-        appendDoubleArray(sb, poles);
+        appendDoubleArray(sb, poles, "a");
+        if (q != null && q.length > 0) {
+            validateMonicFeedback(q);
+            sb.append(",\"q\":");
+            appendDoubleArray(sb, q, "q");
+        }
         sb.append('}');
         enqueueAction("find_ep", sb.toString(), callback);
     }
@@ -267,8 +596,30 @@ public final class BridgeClient implements AutoCloseable {
             if (closing) {
                 return;
             }
-            actionQueue.addLast(new PendingRequest(cmd, json, callback));
+            actionQueue.addLast(new PendingRequest(cmd, json, callback, null));
             lock.notifyAll();
+        }
+    }
+
+    private Response executeSync(String cmd, String json) {
+        if (Thread.currentThread() == workerThread) {
+            throw new IllegalStateException("Cannot call *Sync from bridge worker thread");
+        }
+        CompletableFuture<Response> future = new CompletableFuture<>();
+        synchronized (lock) {
+            if (closing) {
+                return Response.error(cmd, "Bridge client closed");
+            }
+            actionQueue.addLast(new PendingRequest(cmd, json, null, future));
+            lock.notifyAll();
+        }
+        try {
+            return future.get();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return Response.error(cmd, "Interrupted waiting for " + cmd + " response");
+        } catch (ExecutionException ee) {
+            return Response.error(cmd, ee.getMessage());
         }
     }
 
@@ -277,7 +628,7 @@ public final class BridgeClient implements AutoCloseable {
             while (true) {
                 PendingRequest req;
                 synchronized (lock) {
-                    while (actionQueue.isEmpty() && latestSolve == null && !closing) {
+                    while (actionQueue.isEmpty() && latestSolve == null && latestPseudospectrum == null && !closing) {
                         try {
                             lock.wait();
                         } catch (InterruptedException ie) {
@@ -290,19 +641,48 @@ public final class BridgeClient implements AutoCloseable {
                     }
                     if (!actionQueue.isEmpty()) {
                         req = actionQueue.removeFirst();
-                    } else {
+                    } else if (latestSolve != null) {
                         req = latestSolve;
                         latestSolve = null;
+                    } else {
+                        req = latestPseudospectrum;
+                        latestPseudospectrum = null;
                     }
                 }
 
                 Response resp = sendAndReceive(req.cmd, req.json);
+                if (req.future != null) {
+                    req.future.complete(resp);
+                }
                 if (req.callback != null) {
                     SwingUtilities.invokeLater(() -> req.callback.accept(resp));
                 }
             }
         } finally {
+            cancelPendingFutures();
             shutdownProcessOnWorker();
+        }
+    }
+
+    private void cancelPendingFutures() {
+        List<PendingRequest> remaining = new ArrayList<>();
+        synchronized (lock) {
+            while (!actionQueue.isEmpty()) {
+                remaining.add(actionQueue.removeFirst());
+            }
+            if (latestSolve != null) {
+                remaining.add(latestSolve);
+                latestSolve = null;
+            }
+            if (latestPseudospectrum != null) {
+                remaining.add(latestPseudospectrum);
+                latestPseudospectrum = null;
+            }
+        }
+        for (PendingRequest req : remaining) {
+            if (req.future != null) {
+                req.future.complete(Response.error(req.cmd, "Bridge client closed"));
+            }
         }
     }
 
@@ -365,28 +745,43 @@ public final class BridgeClient implements AutoCloseable {
 
     @Override
     public void close() {
+        List<PendingRequest> remaining = new ArrayList<>();
         synchronized (lock) {
             if (closing) {
                 return;
             }
             closing = true;
-            actionQueue.clear();
-            latestSolve = null;
+            while (!actionQueue.isEmpty()) {
+                remaining.add(actionQueue.removeFirst());
+            }
+            if (latestSolve != null) {
+                remaining.add(latestSolve);
+                latestSolve = null;
+            }
+            if (latestPseudospectrum != null) {
+                remaining.add(latestPseudospectrum);
+                latestPseudospectrum = null;
+            }
             lock.notifyAll();
+        }
+        for (PendingRequest req : remaining) {
+            if (req.future != null) {
+                req.future.complete(Response.error(req.cmd, "Bridge client closed"));
+            }
         }
         workerThread.interrupt();
     }
 
-    private static void appendDoubleArray(StringBuilder sb, double[] arr) {
+    private static void appendDoubleArray(StringBuilder sb, double[] arr, String fieldName) {
         if (arr == null || arr.length == 0) {
-            throw new IllegalArgumentException("Poles array must be non-empty");
+            throw new IllegalArgumentException("Array '" + fieldName + "' must be non-empty");
         }
         sb.append('[');
         for (int i = 0; i < arr.length; i++) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(formatDouble(arr[i], "a[" + i + "]"));
+            sb.append(formatDouble(arr[i], fieldName + "[" + i + "]"));
         }
         sb.append(']');
     }
@@ -447,6 +842,9 @@ public final class BridgeClient implements AutoCloseable {
         List<List<ComplexPoint>> trajectories = Collections.emptyList();
         List<EpPoint> epPoints = Collections.emptyList();
         TimeDomainResult timeDomain = null;
+        RobustnessResult robustness = null;
+        EpnDesignResult epnDesign = null;
+        PseudospectrumGrid pseudospectrum = null;
 
         if ("solve".equals(cmd)) {
             if (!rawMap.containsKey("roots")) {
@@ -456,6 +854,17 @@ public final class BridgeClient implements AutoCloseable {
             if (rawMap.containsKey("time_domain") && rawMap.get("time_domain") != null) {
                 timeDomain = parseTimeDomain(rawMap.get("time_domain"));
             }
+            if (rawMap.containsKey("robustness") && rawMap.get("robustness") != null) {
+                robustness = parseRobustness(rawMap.get("robustness"));
+            }
+        } else if ("step_response".equals(cmd)) {
+            if (rawMap.containsKey("time_domain") && rawMap.get("time_domain") != null) {
+                timeDomain = parseTimeDomain(rawMap.get("time_domain"));
+            }
+        } else if ("construct_epn".equals(cmd)) {
+            epnDesign = parseEpnDesign(rawMap);
+        } else if ("pseudospectrum".equals(cmd)) {
+            pseudospectrum = parsePseudospectrum(rawMap);
         } else if ("sweep".equals(cmd) || "braid".equals(cmd)) {
             if (!rawMap.containsKey("trajectories")) {
                 throw new IllegalArgumentException("Missing required 'trajectories' array in " + cmd + " reply");
@@ -468,7 +877,11 @@ public final class BridgeClient implements AutoCloseable {
             epPoints = parseEpPoints(rawMap.get("ep_points"));
         }
 
-        return new Response(status, cmd, message, latencyMs, roots, trajectories, epPoints, timeDomain);
+        return new Response(
+            status, cmd, message, latencyMs,
+            roots, trajectories, epPoints,
+            timeDomain, robustness, epnDesign, pseudospectrum
+        );
     }
 
     private static TimeDomainResult parseTimeDomain(Object obj) {
@@ -488,7 +901,73 @@ public final class BridgeClient implements AutoCloseable {
         if (t.length != y.length) {
             throw new IllegalArgumentException("time_domain.t and time_domain.y lengths differ");
         }
-        return new TimeDomainResult(stable, zeta, overshootPct, settlingTime, tMax, t, y);
+        Double peakU = m.containsKey("peak_u")
+            ? parseNullableFiniteDouble(m.get("peak_u"), "time_domain.peak_u")
+            : null;
+        Double saturatedPct = m.containsKey("saturated_pct")
+            ? parseNullableFiniteDouble(m.get("saturated_pct"), "time_domain.saturated_pct")
+            : null;
+        return new TimeDomainResult(stable, zeta, overshootPct, settlingTime, tMax, t, y, peakU, saturatedPct);
+    }
+
+    private static RobustnessResult parseRobustness(Object obj) {
+        if (!(obj instanceof Map<?, ?> m)) {
+            throw new IllegalArgumentException("Field 'robustness' must be an object");
+        }
+        Double mS = parseNullableFiniteDouble(m.get("m_s"), "robustness.m_s");
+        Double tauCrit = parseNullableFiniteDouble(m.get("tau_crit"), "robustness.tau_crit");
+        Object delayIndObj = m.get("delay_independent");
+        if (!(delayIndObj instanceof Boolean delayIndependent)) {
+            throw new IllegalArgumentException("Field 'robustness.delay_independent' must be a boolean");
+        }
+        Double omegaPc = parseNullableFiniteDouble(m.get("omega_pc"), "robustness.omega_pc");
+        Double gainMargin = parseNullableFiniteDouble(m.get("gain_margin"), "robustness.gain_margin");
+        Object infGmObj = m.get("infinite_gain_margin");
+        if (!(infGmObj instanceof Boolean infiniteGainMargin)) {
+            throw new IllegalArgumentException("Field 'robustness.infinite_gain_margin' must be a boolean");
+        }
+        Double maxPetermann = parseNullableFiniteDouble(m.get("max_petermann"), "robustness.max_petermann");
+        return new RobustnessResult(mS, tauCrit, delayIndependent, omegaPc, gainMargin, infiniteGainMargin, maxPetermann);
+    }
+
+    private static EpnDesignResult parseEpnDesign(Map<?, ?> m) {
+        int n = requireExactInt(m.get("n"), "construct_epn.n");
+        if (n < 3) {
+            throw new IllegalArgumentException("Field 'construct_epn.n' must be >= 3");
+        }
+        double c = requireFiniteDouble(m.get("c"), "construct_epn.c");
+        double kEp = requireFiniteDouble(m.get("k_ep"), "construct_epn.k_ep");
+        double[] q = parseDoubleArray(m.get("q"), "construct_epn.q");
+        if (q.length != n - 1) {
+            throw new IllegalArgumentException("construct_epn.q length must equal n - 1");
+        }
+        return new EpnDesignResult(n, c, kEp, q);
+    }
+
+    private static PseudospectrumGrid parsePseudospectrum(Map<?, ?> m) {
+        int nx = requireExactInt(m.get("nx"), "pseudospectrum.nx");
+        int ny = requireExactInt(m.get("ny"), "pseudospectrum.ny");
+        if (nx < 2 || ny < 2) {
+            throw new IllegalArgumentException("pseudospectrum grid dimensions must be >= 2");
+        }
+        double reMin = requireFiniteDouble(m.get("re_min"), "pseudospectrum.re_min");
+        double reMax = requireFiniteDouble(m.get("re_max"), "pseudospectrum.re_max");
+        double imMin = requireFiniteDouble(m.get("im_min"), "pseudospectrum.im_min");
+        double imMax = requireFiniteDouble(m.get("im_max"), "pseudospectrum.im_max");
+        double[] log10Res = parseDoubleArray(m.get("log10_res"), "pseudospectrum.log10_res");
+        if ((long) log10Res.length != (long) nx * (long) ny) {
+            throw new IllegalArgumentException("pseudospectrum.log10_res length must equal nx * ny");
+        }
+        return new PseudospectrumGrid(nx, ny, reMin, reMax, imMin, imMax, log10Res);
+    }
+
+    private static int requireExactInt(Object obj, String fieldName) {
+        double val = requireFiniteDouble(obj, fieldName);
+        int iv = (int) Math.round(val);
+        if (Math.abs(val - iv) > 1e-9) {
+            throw new IllegalArgumentException("Expected integer value for " + fieldName + ": " + val);
+        }
+        return iv;
     }
 
     private static Double parseNullableFiniteDouble(Object obj, String fieldName) {

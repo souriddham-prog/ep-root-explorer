@@ -12,6 +12,8 @@ import java.awt.Stroke;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Rectangle2D;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import javax.swing.JPanel;
 
@@ -42,12 +44,32 @@ public final class OscilloscopePanel extends JPanel {
     private static final Color TS_COLOR = new Color(255, 214, 92, 210);
     private static final Color HUD_BG = new Color(22, 30, 40, 220);
     private static final Color HUD_BORDER = new Color(64, 84, 108);
+    private static final Color GOOD_COLOR = new Color(64, 232, 160);
+    private static final Color WARN_COLOR = new Color(255, 198, 92);
+    private static final Color BAD_COLOR = new Color(255, 86, 86);
+    private static final Color SAT_WARN_BG = new Color(56, 40, 18, 225);
+    private static final Color SAT_BAD_BG = new Color(60, 22, 24, 230);
+
+    private static final class HudBadge {
+        final String text;
+        final Color textColor;
+        final Color borderColor;
+        final Color bgColor;
+
+        HudBadge(String text, Color textColor, Color borderColor, Color bgColor) {
+            this.text = text;
+            this.textColor = textColor;
+            this.borderColor = borderColor;
+            this.bgColor = bgColor;
+        }
+    }
 
     private transient BridgeClient.TimeDomainResult result;
+    private transient BridgeClient.RobustnessResult robustness;
 
     public OscilloscopePanel() {
-        setPreferredSize(new Dimension(460, 620));
-        setMinimumSize(new Dimension(300, 320));
+        setPreferredSize(new Dimension(480, 620));
+        setMinimumSize(new Dimension(340, 340));
         setBackground(BG_COLOR);
         setDoubleBuffered(true);
     }
@@ -57,8 +79,14 @@ public final class OscilloscopePanel extends JPanel {
         repaint();
     }
 
+    public void setRobustness(BridgeClient.RobustnessResult robustness) {
+        this.robustness = robustness;
+        repaint();
+    }
+
     public void clear() {
         this.result = null;
+        this.robustness = null;
         repaint();
     }
 
@@ -72,14 +100,14 @@ public final class OscilloscopePanel extends JPanel {
 
             int w = getWidth();
             int h = getHeight();
+            int hudBottom = drawHud(g2, w);
+
             int padLeft = 56;
-            int padRight = 20;
-            int padTop = 58;
-            int padBottom = 38;
+            int padRight = 24;
+            int padTop = hudBottom + 24;
+            int padBottom = 42;
             int plotW = Math.max(40, w - padLeft - padRight);
             int plotH = Math.max(40, h - padTop - padBottom);
-
-            drawHud(g2, w);
 
             if (result == null || result.t.length < 2 || result.y.length < 2) {
                 drawFrame(g2, padLeft, padTop, plotW, plotH);
@@ -120,54 +148,130 @@ public final class OscilloscopePanel extends JPanel {
         }
     }
 
-    private void drawHud(Graphics2D g2, int panelW) {
+    private int drawHud(Graphics2D g2, int panelW) {
         g2.setFont(new Font(Font.MONOSPACED, Font.BOLD, 11));
         FontMetrics fm = g2.getFontMetrics();
 
-        int x = 14;
-        int y = 14;
-        int h = 28;
+        List<HudBadge> badges = new ArrayList<>(8);
 
         String stabilityText = result == null ? "NO DATA" : (result.stable ? "STABLE" : "UNSTABLE");
-        Color stabilityColor = result == null ? LABEL_COLOR
-            : (result.stable ? new Color(64, 232, 160) : UNSTABLE_WAVE);
-        x += drawBadge(g2, fm, x, y, h, stabilityText, stabilityColor) + 8;
+        Color stabilityColor = result == null ? LABEL_COLOR : (result.stable ? GOOD_COLOR : UNSTABLE_WAVE);
+        badges.add(new HudBadge(stabilityText, stabilityColor, HUD_BORDER, HUD_BG));
 
         String zetaText = "\u03B6: " + formatMetric(result == null ? null : result.zeta, "%.3f");
-        x += drawBadge(g2, fm, x, y, h, zetaText, new Color(130, 210, 255)) + 8;
+        badges.add(new HudBadge(zetaText, new Color(130, 210, 255), HUD_BORDER, HUD_BG));
 
         Double osVal = result == null ? null : result.overshootPct;
         String osText = "%OS: " + (osVal == null || !Double.isFinite(osVal)
             ? "--" : String.format(Locale.ROOT, "%.1f%%", osVal));
-        x += drawBadge(g2, fm, x, y, h, osText, new Color(255, 198, 110)) + 8;
+        badges.add(new HudBadge(osText, new Color(255, 198, 110), HUD_BORDER, HUD_BG));
 
         Double tsVal = result == null ? null : result.settlingTime;
-        String tsText = "Ts: " + (tsVal == null ? "--" : String.format(Locale.ROOT, "%.2fs", tsVal));
-        if (x + fm.stringWidth(tsText) + 20 <= panelW) {
-            drawBadge(g2, fm, x, y, h, tsText, TS_COLOR);
+        String tsText = "Ts: " + (tsVal == null || !Double.isFinite(tsVal)
+            ? "--" : String.format(Locale.ROOT, "%.2fs", tsVal));
+        badges.add(new HudBadge(tsText, TS_COLOR, HUD_BORDER, HUD_BG));
+
+        // Ms sensitivity peak badge
+        Double msVal = robustness == null ? null : robustness.mS;
+        Color msColor = LABEL_COLOR;
+        String msText = "Ms: --";
+        if (msVal != null && Double.isFinite(msVal)) {
+            msText = String.format(Locale.ROOT, "Ms: %.2f", msVal);
+            if (msVal < 1.4) {
+                msColor = GOOD_COLOR;
+            } else if (msVal <= 2.0) {
+                msColor = WARN_COLOR;
+            } else {
+                msColor = BAD_COLOR;
+            }
         }
+        badges.add(new HudBadge(msText, msColor, HUD_BORDER, HUD_BG));
+
+        // tau_crit delay margin badge
+        String tauText = "\u03C4_crit: --";
+        Color tauColor = new Color(165, 200, 255);
+        if (robustness != null) {
+            if (robustness.delayIndependent) {
+                tauText = "\u03C4_crit: \u221E";
+                tauColor = GOOD_COLOR;
+            } else if (robustness.tauCrit != null && Double.isFinite(robustness.tauCrit)) {
+                tauText = String.format(Locale.ROOT, "\u03C4_crit: %.2fs", robustness.tauCrit);
+                tauColor = robustness.tauCrit < 0.25 ? WARN_COLOR : GOOD_COLOR;
+            }
+        }
+        badges.add(new HudBadge(tauText, tauColor, HUD_BORDER, HUD_BG));
+
+        // Max Petermann factor K_P badge
+        String kpText = "K_P: --";
+        Color kpColor = new Color(214, 178, 255);
+        if (robustness != null) {
+            if (robustness.maxPetermann == null) {
+                kpText = "K_P: EP";
+                kpColor = new Color(255, 110, 220);
+            } else if (Double.isFinite(robustness.maxPetermann)) {
+                double kp = robustness.maxPetermann;
+                if (kp >= 1000.0) {
+                    kpText = String.format(Locale.ROOT, "K_P: %.2e", kp);
+                    kpColor = BAD_COLOR;
+                } else {
+                    kpText = String.format(Locale.ROOT, "K_P: %.2f", kp);
+                    kpColor = kp >= 10.0 ? WARN_COLOR : GOOD_COLOR;
+                }
+            }
+        }
+        badges.add(new HudBadge(kpText, kpColor, HUD_BORDER, HUD_BG));
+
+        // Actuator saturation warning badge
+        if (result != null && result.saturatedPct != null
+                && Double.isFinite(result.saturatedPct) && result.saturatedPct > 0.0) {
+            double sat = result.saturatedPct;
+            boolean severe = sat >= 25.0;
+            String satText = String.format(Locale.ROOT, "SAT: %.1f%%", sat);
+            Color fg = severe ? BAD_COLOR : WARN_COLOR;
+            Color bd = severe ? new Color(200, 72, 72) : new Color(204, 152, 62);
+            Color bg = severe ? SAT_BAD_BG : SAT_WARN_BG;
+            badges.add(new HudBadge(satText, fg, bd, bg));
+        }
+
+        int marginLeft = 14;
+        int marginRight = 14;
+        int maxX = Math.max(marginLeft + 80, panelW - marginRight);
+        int x = marginLeft;
+        int y = 12;
+        int h = 24;
+        int gapX = 6;
+        int gapY = 6;
+        int pad = 8;
+
+        for (HudBadge badge : badges) {
+            int bw = fm.stringWidth(badge.text) + 2 * pad;
+            if (x > marginLeft && x + bw > maxX) {
+                x = marginLeft;
+                y += h + gapY;
+            }
+            drawBadge(g2, fm, x, y, bw, h, pad, badge);
+            x += bw + gapX;
+        }
+        return y + h;
     }
 
-    private static int drawBadge(
-        Graphics2D g2, FontMetrics fm, int x, int y, int h, String text, Color textColor
+    private static void drawBadge(
+        Graphics2D g2, FontMetrics fm, int x, int y, int w, int h, int pad, HudBadge badge
     ) {
-        int pad = 10;
-        int w = fm.stringWidth(text) + 2 * pad;
-        g2.setColor(HUD_BG);
+        g2.setColor(badge.bgColor);
         g2.fillRoundRect(x, y, w, h, 8, 8);
-        g2.setColor(HUD_BORDER);
+        g2.setColor(badge.borderColor);
         g2.setStroke(new BasicStroke(1.0f));
         g2.drawRoundRect(x, y, w, h, 8, 8);
-        g2.setColor(textColor);
+        g2.setColor(badge.textColor);
         int ty = y + (h + fm.getAscent() - fm.getDescent()) / 2;
-        g2.drawString(text, x + pad, ty);
-        return w;
+        g2.drawString(badge.text, x + pad, ty);
     }
 
     private void drawFrame(Graphics2D g2, int px, int py, int pw, int ph) {
         g2.setColor(AXIS_COLOR);
         g2.setStroke(new BasicStroke(1.2f));
-        g2.draw(new Rectangle2D.Double(px, py, pw, ph));
+        g2.drawRect(px, py, pw, ph);
     }
 
     private void drawGridAndAxes(
@@ -189,7 +293,9 @@ public final class OscilloscopePanel extends JPanel {
 
                 g2.setColor(LABEL_COLOR);
                 String lbl = formatTick(t);
-                g2.drawString(lbl, (float) (sx - fm.stringWidth(lbl) * 0.5), py + ph + 15);
+                int lblW = fm.stringWidth(lbl);
+                double drawX = Math.max(px - 2, Math.min(getWidth() - lblW - 6, sx - lblW * 0.5));
+                g2.drawString(lbl, (float) drawX, py + ph + 15);
 
                 double next = t + tStep;
                 if (!(next > t) || !Double.isFinite(next)) {
@@ -326,7 +432,7 @@ public final class OscilloscopePanel extends JPanel {
         String xTitle = "Time t (s)";
         FontMetrics fm = g2.getFontMetrics();
         g2.drawString(xTitle, px + (pw - fm.stringWidth(xTitle)) / 2, py + ph + 32);
-        g2.drawString("y(t)", 10, py - 6);
+        g2.drawString("y(t)", 14, py - 7);
     }
 
     private static double computeTMax(BridgeClient.TimeDomainResult td) {

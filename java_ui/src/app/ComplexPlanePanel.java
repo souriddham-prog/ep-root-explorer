@@ -4,6 +4,7 @@ import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Point;
@@ -16,6 +17,7 @@ import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -64,11 +66,16 @@ public final class ComplexPlanePanel extends JPanel {
     private transient List<List<BridgeClient.ComplexPoint>> trajectories = Collections.emptyList();
     private transient List<BridgeClient.ComplexPoint> currentRoots = Collections.emptyList();
     private transient List<BridgeClient.EpPoint> epPoints = Collections.emptyList();
+    private transient BridgeClient.PseudospectrumGrid pseudospectrum;
+    private transient BridgeClient.PseudospectrumGrid cachedPseudospectrumGrid;
+    private transient BufferedImage pseudospectrumImage;
+    private transient Runnable onViewSettled;
 
     private double centerRe = 0.0;
     private double centerIm = 0.0;
     private double pixelsPerUnit = 60.0;
     private boolean controlMode;
+    private boolean draggedSincePress;
     private Point lastDragPoint;
 
     public ComplexPlanePanel() {
@@ -80,6 +87,7 @@ public final class ComplexPlanePanel extends JPanel {
             @Override
             public void mousePressed(MouseEvent e) {
                 lastDragPoint = e.getPoint();
+                draggedSincePress = false;
             }
 
             @Override
@@ -90,6 +98,9 @@ public final class ComplexPlanePanel extends JPanel {
                 }
                 int dx = e.getX() - lastDragPoint.x;
                 int dy = e.getY() - lastDragPoint.y;
+                if (dx != 0 || dy != 0) {
+                    draggedSincePress = true;
+                }
                 centerRe -= dx / pixelsPerUnit;
                 centerIm += dy / pixelsPerUnit;
                 lastDragPoint = e.getPoint();
@@ -98,13 +109,19 @@ public final class ComplexPlanePanel extends JPanel {
 
             @Override
             public void mouseReleased(MouseEvent e) {
+                boolean notify = draggedSincePress;
                 lastDragPoint = null;
+                draggedSincePress = false;
+                if (notify) {
+                    notifyViewSettled();
+                }
             }
 
             @Override
             public void mouseClicked(MouseEvent e) {
                 if (e.getClickCount() == 2) {
                     autoFit();
+                    notifyViewSettled();
                 }
             }
 
@@ -119,6 +136,7 @@ public final class ComplexPlanePanel extends JPanel {
                 centerRe += (reBefore - reAfter);
                 centerIm += (imBefore - imAfter);
                 repaint();
+                notifyViewSettled();
             }
         };
         addMouseListener(mouse);
@@ -153,6 +171,38 @@ public final class ComplexPlanePanel extends JPanel {
     public void setEpPoints(List<BridgeClient.EpPoint> epPoints) {
         this.epPoints = epPoints == null ? Collections.emptyList() : epPoints;
         repaint();
+    }
+
+    public void setPseudospectrum(BridgeClient.PseudospectrumGrid grid) {
+        this.pseudospectrum = grid;
+        if (grid != cachedPseudospectrumGrid) {
+            cachedPseudospectrumGrid = null;
+            pseudospectrumImage = null;
+        }
+        repaint();
+    }
+
+    public void setOnViewSettled(Runnable listener) {
+        this.onViewSettled = listener;
+    }
+
+    public double[] getVisibleBounds() {
+        int w = getWidth() > 0 ? getWidth() : getPreferredSize().width;
+        int h = getHeight() > 0 ? getHeight() : getPreferredSize().height;
+        double halfRe = (w * 0.5) / pixelsPerUnit;
+        double halfIm = (h * 0.5) / pixelsPerUnit;
+        return new double[] {
+            centerRe - halfRe,
+            centerRe + halfRe,
+            centerIm - halfIm,
+            centerIm + halfIm,
+        };
+    }
+
+    private void notifyViewSettled() {
+        if (onViewSettled != null) {
+            onViewSettled.run();
+        }
     }
 
     public void clearOverlays() {
@@ -258,6 +308,7 @@ public final class ComplexPlanePanel extends JPanel {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
 
+            drawPseudospectrum(g2);
             drawGridAndAxes(g2);
             if (controlMode) {
                 drawControlOverlay(g2);
@@ -270,6 +321,105 @@ public final class ComplexPlanePanel extends JPanel {
         } finally {
             g2.dispose();
         }
+    }
+
+    private void drawPseudospectrum(Graphics2D g2) {
+        BridgeClient.PseudospectrumGrid grid = this.pseudospectrum;
+        if (grid == null || grid.nx < 2 || grid.ny < 2 || grid.log10Res == null) {
+            return;
+        }
+        if (grid != cachedPseudospectrumGrid || pseudospectrumImage == null) {
+            pseudospectrumImage = buildPseudospectrumImage(grid);
+            cachedPseudospectrumGrid = grid;
+        }
+        if (pseudospectrumImage == null) {
+            return;
+        }
+        double sx0 = reToScreen(grid.reMin);
+        double sx1 = reToScreen(grid.reMax);
+        double sy0 = imToScreen(grid.imMax);
+        double sy1 = imToScreen(grid.imMin);
+        if (!Double.isFinite(sx0) || !Double.isFinite(sx1)
+                || !Double.isFinite(sy0) || !Double.isFinite(sy1)) {
+            return;
+        }
+        double drawW = sx1 - sx0;
+        double drawH = sy1 - sy0;
+        if (drawW <= 1.0 || drawH <= 1.0) {
+            return;
+        }
+        Object prevInterp = g2.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2.setRenderingHint(
+            RenderingHints.KEY_INTERPOLATION,
+            RenderingHints.VALUE_INTERPOLATION_BILINEAR
+        );
+        g2.drawImage(
+            pseudospectrumImage,
+            (int) Math.floor(sx0),
+            (int) Math.floor(sy0),
+            (int) Math.ceil(drawW),
+            (int) Math.ceil(drawH),
+            null
+        );
+        if (prevInterp != null) {
+            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    private static BufferedImage buildPseudospectrumImage(BridgeClient.PseudospectrumGrid grid) {
+        int nx = grid.nx;
+        int ny = grid.ny;
+        if (grid.log10Res.length < nx * ny) {
+            return null;
+        }
+        BufferedImage img = new BufferedImage(nx, ny, BufferedImage.TYPE_INT_ARGB);
+        for (int iy = 0; iy < ny; iy++) {
+            int py = ny - 1 - iy;
+            int rowOffset = iy * nx;
+            for (int ix = 0; ix < nx; ix++) {
+                double v = grid.log10Res[rowOffset + ix];
+                if (!Double.isFinite(v)) {
+                    img.setRGB(ix, py, 0);
+                    continue;
+                }
+                double clamped = Math.max(0.0, Math.min(6.0, v));
+                double t = clamped / 6.0;
+                double frac = clamped - Math.floor(clamped);
+                double contourDist = Math.min(frac, 1.0 - frac);
+                boolean onContour = clamped >= 0.9 && contourDist < 0.06;
+
+                int r;
+                int g;
+                int b;
+                if (t < 0.35) {
+                    double u = t / 0.35;
+                    r = (int) Math.round(28 + u * (24 - 28));
+                    g = (int) Math.round(42 + u * (138 - 42));
+                    b = (int) Math.round(98 + u * (178 - 98));
+                } else if (t < 0.70) {
+                    double u = (t - 0.35) / 0.35;
+                    r = (int) Math.round(24 + u * (238 - 24));
+                    g = (int) Math.round(138 + u * (176 - 138));
+                    b = (int) Math.round(178 + u * (64 - 178));
+                } else {
+                    double u = (t - 0.70) / 0.30;
+                    r = (int) Math.round(238 + u * (255 - 238));
+                    g = (int) Math.round(176 + u * (78 - 176));
+                    b = (int) Math.round(64 + u * (148 - 64));
+                }
+
+                int alpha = (int) Math.round(18 + 146 * Math.pow(t, 0.85));
+                if (onContour) {
+                    r = Math.min(255, r + 42);
+                    g = Math.min(255, g + 42);
+                    b = Math.min(255, b + 42);
+                    alpha = Math.min(210, alpha + 38);
+                }
+                int argb = (alpha << 24) | (r << 16) | (g << 8) | b;
+                img.setRGB(ix, py, argb);
+            }
+        }
+        return img;
     }
 
     private void drawControlOverlay(Graphics2D g2) {
@@ -286,11 +436,17 @@ public final class ComplexPlanePanel extends JPanel {
             g2.setColor(RHP_SHADE_COLOR);
             g2.fill(new Rectangle2D.Double(shadeX, 0.0, w - shadeX, h));
 
-            g2.setFont(new Font(Font.MONOSPACED, Font.BOLD, 12));
-            g2.setColor(RHP_LABEL_COLOR);
-            double labelX = Math.max(shadeX + 10.0, Math.min(w - 132.0, shadeX + 12.0));
-            if (labelX + 110.0 < w) {
-                g2.drawString("UNSTABLE (RHP)", (float) labelX, 24.0f);
+            Font labelFont = new Font(Font.MONOSPACED, Font.BOLD, 12);
+            g2.setFont(labelFont);
+            FontMetrics fm = g2.getFontMetrics();
+            String label = "UNSTABLE (RHP)";
+            int textW = fm.stringWidth(label);
+            double rhpWidth = w - shadeX;
+            if (rhpWidth >= textW + 20.0) {
+                g2.setColor(RHP_LABEL_COLOR);
+                double labelX = Math.max(shadeX + 10.0, w - textW - 14.0);
+                // Place cleanly in the upper-right of the RHP, below the top-left legend strip.
+                g2.drawString(label, (float) labelX, 48.0f);
             }
         }
 
