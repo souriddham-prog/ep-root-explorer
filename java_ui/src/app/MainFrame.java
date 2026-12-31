@@ -4,9 +4,11 @@ import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.GraphicsEnvironment;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.awt.Rectangle;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
@@ -30,6 +32,7 @@ import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.UIManager;
 
 /**
@@ -42,6 +45,8 @@ public final class MainFrame extends JFrame {
     private static final int SOLVER_COMPANION = 0;
     private static final int SOLVER_ABERTH = 1;
     private static final int SLIDER_SCALE = 100; // -10.00 to +10.00
+    private static final int PSEUDOSPECTRUM_NX = 100;
+    private static final int PSEUDOSPECTRUM_NY = 80;
 
     private static final String[] PRESETS = {
         "n=2 [1, 3]",
@@ -50,14 +55,18 @@ public final class MainFrame extends JFrame {
         "Control: 3-Pole Drone [-2, -3, -5]",
         "Control: Unstable Plant -> EP3 [-17/7, -10/7, 18/7]",
         "Control: Slow Plant [-0.1, -0.2, -4.0]",
+        "Control: Exact EP4 [-24/5, -19/5, 11/5, 16/5]",
+        "Control: Exact EP5 [-21/2, -19/2, 1/2, 3/2, 21/2]",
+        "Control: Exact EP6 [-304/49, -192/49, -129/49, 81/49, 144/49, 256/49]",
         "Custom",
     };
-    private static final int PRESET_CUSTOM_INDEX = 6;
+    private static final int PRESET_CUSTOM_INDEX = 9;
 
     private final transient BridgeClient bridge;
     private final ComplexPlanePanel canvas;
     private final OscilloscopePanel oscilloscope;
     private final JSplitPane splitPane;
+    private final Timer pseudospectrumTimer;
 
     private final JComboBox<String> presetCombo;
     private final JTextField polesField;
@@ -69,11 +78,17 @@ public final class MainFrame extends JFrame {
     private final JRadioButton aberthRadio;
     private final JToggleButton controlModeToggle;
     private final JCheckBox includeZeroCheck;
+    private final JSpinner delaySpinner;
+    private final JSpinner uMaxSpinner;
+    private final JCheckBox pseudospectraCheck;
+    private final JCheckBox literalFpBitsCheck;
     private final JSpinner radiusSpinner;
     private final JSpinner turnsSpinner;
     private final JLabel statusLabel;
 
     private double[] currentPoles = {12.0, 13.0, 15.0};
+    private double[] currentQ;
+    private boolean usingCustomQ;
     private boolean updatingControls;
     private String lastEpSummary = "none";
     private final AtomicLong stateEpoch = new AtomicLong(0L);
@@ -85,9 +100,12 @@ public final class MainFrame extends JFrame {
         this.oscilloscope = new OscilloscopePanel();
         this.splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, canvas, oscilloscope);
         this.splitPane.setContinuousLayout(true);
-        this.splitPane.setResizeWeight(0.62);
+        this.splitPane.setResizeWeight(0.58);
         this.splitPane.setDividerSize(0);
         this.oscilloscope.setVisible(false);
+
+        this.pseudospectrumTimer = new Timer(120, e -> fetchPseudospectrum());
+        this.pseudospectrumTimer.setRepeats(false);
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         setLayout(new BorderLayout(0, 0));
@@ -99,9 +117,11 @@ public final class MainFrame extends JFrame {
         JButton applyPolesBtn = new JButton("Apply");
 
         reKSlider = new JSlider(-10 * SLIDER_SCALE, 10 * SLIDER_SCALE, 0);
-        reKSpinner = new JSpinner(new SpinnerNumberModel(0.0, -1000.0, 1000.0, 0.05));
+        reKSpinner = new JSpinner(new SpinnerNumberModel(0.0, -1000.0, 1000.0, 0.01));
+        reKSpinner.setEditor(new JSpinner.NumberEditor(reKSpinner, "0.####"));
         imKSlider = new JSlider(-10 * SLIDER_SCALE, 10 * SLIDER_SCALE, 0);
-        imKSpinner = new JSpinner(new SpinnerNumberModel(0.0, -1000.0, 1000.0, 0.05));
+        imKSpinner = new JSpinner(new SpinnerNumberModel(0.0, -1000.0, 1000.0, 0.01));
+        imKSpinner.setEditor(new JSpinner.NumberEditor(imKSpinner, "0.####"));
 
         companionRadio = new JRadioButton("Companion");
         aberthRadio = new JRadioButton("Aberth", true);
@@ -112,6 +132,29 @@ public final class MainFrame extends JFrame {
         controlModeToggle = new JToggleButton("Control Mode");
         includeZeroCheck = new JCheckBox("Include Zero (z0)", true);
         includeZeroCheck.setEnabled(false);
+
+        delaySpinner = new JSpinner(new SpinnerNumberModel(0.0, 0.0, 5.0, 0.05));
+        delaySpinner.setEditor(new JSpinner.NumberEditor(delaySpinner, "0.00"));
+        delaySpinner.setToolTipText("Loop time delay \u03C4 in seconds (0.00 = delay-free)");
+        delaySpinner.setEnabled(false);
+
+        uMaxSpinner = new JSpinner(new SpinnerNumberModel(0.0, 0.0, 10000.0, 10.0));
+        uMaxSpinner.setEditor(new JSpinner.NumberEditor(uMaxSpinner, "0.#"));
+        uMaxSpinner.setToolTipText(
+            "Max plant input magnitude u_max (0 = unlimited; e.g. steady-state u_ss = 30 for [-2, -3, -5])"
+        );
+        uMaxSpinner.setEnabled(false);
+
+        pseudospectraCheck = new JCheckBox("Pseudospectra", false);
+        pseudospectraCheck.setToolTipText(
+            "Heatmap renders the undelayed rank-one resolvent ||(zI - M)^(-1)||_2; "
+            + "yellow dots show true delayed roots when \u03C4 > 0."
+        );
+
+        literalFpBitsCheck = new JCheckBox("Literal FP Bits", false);
+        literalFpBitsCheck.setToolTipText(
+            "Send resolve_input_bits=true to inspect IEEE-754 input-rounding splits on high-order EP presets"
+        );
 
         radiusSpinner = new JSpinner(new SpinnerNumberModel(0.5, 0.01, 100.0, 0.1));
         turnsSpinner = new JSpinner(new SpinnerNumberModel(3, 1, 10, 1));
@@ -134,10 +177,12 @@ public final class MainFrame extends JFrame {
         add(statusLabel, BorderLayout.SOUTH);
 
         wireEvents(applyPolesBtn, sweepBtn, braidBtn, findEpBtn, fitBtn);
+        canvas.setOnViewSettled(this::schedulePseudospectrum);
 
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
+                pseudospectrumTimer.stop();
                 if (MainFrame.this.bridge != null) {
                     MainFrame.this.bridge.close();
                 }
@@ -146,8 +191,17 @@ public final class MainFrame extends JFrame {
         });
 
         pack();
-        setMinimumSize(new Dimension(960, 680));
-        setLocationRelativeTo(null);
+        Rectangle maxBounds = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+        int maxW = Math.max(400, maxBounds.width - 16);
+        int maxH = Math.max(300, maxBounds.height - 16);
+        setMinimumSize(new Dimension(Math.min(1020, maxW), Math.min(700, maxH)));
+        int targetW = Math.min(getWidth(), maxW);
+        int targetH = Math.min(getHeight(), maxH);
+        setSize(targetW, targetH);
+        setLocation(
+            maxBounds.x + (maxBounds.width - targetW) / 2,
+            maxBounds.y + (maxBounds.height - targetH) / 2
+        );
 
         canvas.setPoles(currentPoles);
         triggerSolveAndOverlays();
@@ -185,8 +239,8 @@ public final class MainFrame extends JFrame {
         JPanel row1 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         reKSlider.setPreferredSize(new Dimension(170, 24));
         imKSlider.setPreferredSize(new Dimension(170, 24));
-        reKSpinner.setPreferredSize(new Dimension(76, 24));
-        imKSpinner.setPreferredSize(new Dimension(76, 24));
+        reKSpinner.setPreferredSize(new Dimension(94, 24));
+        imKSpinner.setPreferredSize(new Dimension(94, 24));
         row1.add(new JLabel("Re(K):"));
         row1.add(reKSlider);
         row1.add(reKSpinner);
@@ -200,6 +254,8 @@ public final class MainFrame extends JFrame {
         JPanel row2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         radiusSpinner.setPreferredSize(new Dimension(64, 24));
         turnsSpinner.setPreferredSize(new Dimension(52, 24));
+        delaySpinner.setPreferredSize(new Dimension(64, 24));
+        uMaxSpinner.setPreferredSize(new Dimension(76, 24));
         row2.add(sweepBtn);
         row2.add(braidBtn);
         row2.add(findEpBtn);
@@ -213,6 +269,18 @@ public final class MainFrame extends JFrame {
         row2.add(includeZeroCheck);
         gc.gridy = 2;
         outer.add(row2, gc);
+
+        // Row 3: v3.0 Control / Non-normal options
+        JPanel row3 = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        row3.add(new JLabel("Delay \u03C4 (s):"));
+        row3.add(delaySpinner);
+        row3.add(new JLabel("  u_max (input):"));
+        row3.add(uMaxSpinner);
+        row3.add(new JLabel("   "));
+        row3.add(pseudospectraCheck);
+        row3.add(literalFpBitsCheck);
+        gc.gridy = 3;
+        outer.add(row3, gc);
 
         return outer;
     }
@@ -236,7 +304,9 @@ public final class MainFrame extends JFrame {
             updatingControls = true;
             reKSpinner.setValue(val);
             updatingControls = false;
+            stateEpoch.incrementAndGet();
             triggerSolve();
+            schedulePseudospectrum();
         });
 
         reKSpinner.addChangeListener(e -> {
@@ -248,7 +318,9 @@ public final class MainFrame extends JFrame {
             updatingControls = true;
             reKSlider.setValue(clamped);
             updatingControls = false;
+            stateEpoch.incrementAndGet();
             triggerSolve();
+            schedulePseudospectrum();
         });
 
         imKSlider.addChangeListener(e -> {
@@ -259,7 +331,9 @@ public final class MainFrame extends JFrame {
             updatingControls = true;
             imKSpinner.setValue(val);
             updatingControls = false;
+            stateEpoch.incrementAndGet();
             triggerSolve();
+            schedulePseudospectrum();
         });
 
         imKSpinner.addChangeListener(e -> {
@@ -271,7 +345,9 @@ public final class MainFrame extends JFrame {
             updatingControls = true;
             imKSlider.setValue(clamped);
             updatingControls = false;
+            stateEpoch.incrementAndGet();
             triggerSolve();
+            schedulePseudospectrum();
         });
 
         companionRadio.addActionListener(e -> {
@@ -287,6 +363,7 @@ public final class MainFrame extends JFrame {
             setControlModeEnabled(controlModeToggle.isSelected());
             stateEpoch.incrementAndGet();
             triggerSolve();
+            schedulePseudospectrum();
         });
 
         includeZeroCheck.addActionListener(e -> {
@@ -294,10 +371,43 @@ public final class MainFrame extends JFrame {
             triggerSolve();
         });
 
+        delaySpinner.addChangeListener(e -> {
+            if (updatingControls) {
+                return;
+            }
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+
+        uMaxSpinner.addChangeListener(e -> {
+            if (updatingControls) {
+                return;
+            }
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+
+        pseudospectraCheck.addActionListener(e -> {
+            if (pseudospectraCheck.isSelected()) {
+                schedulePseudospectrum();
+            } else {
+                pseudospectrumTimer.stop();
+                canvas.setPseudospectrum(null);
+            }
+        });
+
+        literalFpBitsCheck.addActionListener(e -> {
+            stateEpoch.incrementAndGet();
+            triggerSolve();
+        });
+
         sweepBtn.addActionListener(e -> triggerSweep());
         braidBtn.addActionListener(e -> triggerBraid());
         findEpBtn.addActionListener(e -> triggerFindEp());
-        fitBtn.addActionListener(e -> canvas.autoFit());
+        fitBtn.addActionListener(e -> {
+            canvas.autoFit();
+            schedulePseudospectrum();
+        });
     }
 
     private void setControlModeEnabled(boolean enabled) {
@@ -306,6 +416,8 @@ public final class MainFrame extends JFrame {
         }
         canvas.setControlMode(enabled);
         includeZeroCheck.setEnabled(enabled);
+        delaySpinner.setEnabled(enabled);
+        uMaxSpinner.setEnabled(enabled);
         imKSlider.setEnabled(!enabled);
         imKSpinner.setEnabled(!enabled);
 
@@ -318,10 +430,19 @@ public final class MainFrame extends JFrame {
             if (!oscilloscope.isVisible()) {
                 oscilloscope.setVisible(true);
                 splitPane.setDividerSize(7);
-                if (getWidth() < 1180) {
-                    setSize(1240, Math.max(getHeight(), 700));
+                Rectangle maxBounds = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+                int maxW = Math.max(400, maxBounds.width - 16);
+                int maxH = Math.max(300, maxBounds.height - 16);
+                int nextW = Math.min(Math.max(getWidth(), 1280), maxW);
+                int nextH = Math.min(Math.max(getHeight(), 720), maxH);
+                if (nextW != getWidth() || nextH != getHeight()) {
+                    setSize(nextW, nextH);
+                    setLocation(
+                        maxBounds.x + (maxBounds.width - nextW) / 2,
+                        maxBounds.y + (maxBounds.height - nextH) / 2
+                    );
                 }
-                SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(0.58));
+                SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(0.56));
             }
         } else {
             oscilloscope.clear();
@@ -333,10 +454,12 @@ public final class MainFrame extends JFrame {
     }
 
     private void applyPreset(int idx) {
+        boolean isEpnPreset = false;
         switch (idx) {
             case 0 -> {
                 currentPoles = new double[] {1.0, 3.0};
                 polesField.setText("1, 3");
+                resetLinearFeedbackAndSim();
                 setK(-0.536, 0.0);
                 radiusSpinner.setValue(0.2);
                 turnsSpinner.setValue(1);
@@ -344,6 +467,7 @@ public final class MainFrame extends JFrame {
             case 1 -> {
                 currentPoles = new double[] {12.0, 13.0, 15.0};
                 polesField.setText("12, 13, 15");
+                resetLinearFeedbackAndSim();
                 setK(0.0, 0.0);
                 radiusSpinner.setValue(0.5);
                 turnsSpinner.setValue(2);
@@ -351,6 +475,7 @@ public final class MainFrame extends JFrame {
             case 2 -> {
                 currentPoles = new double[] {-17.0 / 7.0, -10.0 / 7.0, 18.0 / 7.0};
                 polesField.setText("-17/7, -10/7, 18/7");
+                resetLinearFeedbackAndSim();
                 setK(-7.0, 0.0);
                 radiusSpinner.setValue(0.5);
                 turnsSpinner.setValue(3);
@@ -358,6 +483,7 @@ public final class MainFrame extends JFrame {
             case 3 -> {
                 currentPoles = new double[] {-2.0, -3.0, -5.0};
                 polesField.setText("-2, -3, -5");
+                resetLinearFeedbackAndSim();
                 setControlModeEnabled(true);
                 setK(-0.0804, 0.0);
                 radiusSpinner.setValue(0.3);
@@ -366,6 +492,7 @@ public final class MainFrame extends JFrame {
             case 4 -> {
                 currentPoles = new double[] {-17.0 / 7.0, -10.0 / 7.0, 18.0 / 7.0};
                 polesField.setText("-17/7, -10/7, 18/7");
+                resetLinearFeedbackAndSim();
                 setControlModeEnabled(true);
                 setK(-7.0, 0.0);
                 radiusSpinner.setValue(0.5);
@@ -374,10 +501,44 @@ public final class MainFrame extends JFrame {
             case 5 -> {
                 currentPoles = new double[] {-0.1, -0.2, -4.0};
                 polesField.setText("-0.1, -0.2, -4.0");
+                resetLinearFeedbackAndSim();
                 setControlModeEnabled(true);
                 setK(0.0, 0.0);
                 radiusSpinner.setValue(0.2);
                 turnsSpinner.setValue(1);
+            }
+            case 6 -> {
+                currentPoles = new double[] {-24.0 / 5.0, -19.0 / 5.0, 11.0 / 5.0, 16.0 / 5.0};
+                polesField.setText("-24/5, -19/5, 11/5, 16/5");
+                resetSimParams();
+                setControlModeEnabled(true);
+                setK(25.0, 0.0);
+                radiusSpinner.setValue(0.2);
+                turnsSpinner.setValue(4);
+                isEpnPreset = true;
+            }
+            case 7 -> {
+                currentPoles = new double[] {-21.0 / 2.0, -19.0 / 2.0, 1.0 / 2.0, 3.0 / 2.0, 21.0 / 2.0};
+                polesField.setText("-21/2, -19/2, 1/2, 3/2, 21/2");
+                resetSimParams();
+                setControlModeEnabled(true);
+                setK(-151.0, 0.0);
+                radiusSpinner.setValue(0.2);
+                turnsSpinner.setValue(5);
+                isEpnPreset = true;
+            }
+            case 8 -> {
+                currentPoles = new double[] {
+                    -304.0 / 49.0, -192.0 / 49.0, -129.0 / 49.0,
+                    81.0 / 49.0, 144.0 / 49.0, 256.0 / 49.0
+                };
+                polesField.setText("-304/49, -192/49, -129/49, 81/49, 144/49, 256/49");
+                resetSimParams();
+                setControlModeEnabled(true);
+                setK(49.0, 0.0);
+                radiusSpinner.setValue(0.1);
+                turnsSpinner.setValue(6);
+                isEpnPreset = true;
             }
             default -> {
                 return;
@@ -387,19 +548,74 @@ public final class MainFrame extends JFrame {
         lastEpSummary = "none";
         canvas.setPoles(currentPoles);
         canvas.clearOverlays();
+        canvas.setPseudospectrum(null);
         oscilloscope.clear();
-        triggerSolveAndOverlays();
+        if (isEpnPreset) {
+            loadEpnPresetDesign();
+        } else {
+            triggerSolveAndOverlays();
+        }
+    }
+
+    private void resetLinearFeedbackAndSim() {
+        usingCustomQ = false;
+        currentQ = null;
+        resetSimParams();
+    }
+
+    private void resetSimParams() {
+        updatingControls = true;
+        delaySpinner.setValue(0.0);
+        uMaxSpinner.setValue(0.0);
+        updatingControls = false;
+    }
+
+    private void loadEpnPresetDesign() {
+        if (bridge == null) {
+            return;
+        }
+        final long epoch = stateEpoch.get();
+        final double[] polesSnapshot = currentPoles.clone();
+        try {
+            bridge.constructEpnAsync(polesSnapshot, resp -> {
+                if (epoch != stateEpoch.get()) {
+                    return;
+                }
+                if (!resp.isOk() || resp.epnDesign == null) {
+                    statusLabel.setText("Error (construct_epn): " + resp.message);
+                    return;
+                }
+                BridgeClient.EpnDesignResult design = resp.epnDesign;
+                currentQ = design.q.clone();
+                usingCustomQ = true;
+                setK(design.kEp, 0.0);
+                lastEpSummary = String.format(
+                    Locale.ROOT,
+                    "Exact EP%d (K=%.4f, s_EP=%.4f, deg Q=%d)",
+                    design.n, design.kEp, design.c, design.q.length - 1
+                );
+                canvas.autoFit();
+                triggerSolve();
+                triggerFindEp();
+                schedulePseudospectrum();
+            });
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (construct_epn): " + ex.getMessage());
+        }
     }
 
     private void applyCustomPoles() {
         try {
             double[] parsed = parsePolesText(polesField.getText());
             currentPoles = parsed;
+            usingCustomQ = false;
+            currentQ = null;
             presetCombo.setSelectedIndex(PRESET_CUSTOM_INDEX);
             stateEpoch.incrementAndGet();
             lastEpSummary = "none";
             canvas.setPoles(currentPoles);
             canvas.clearOverlays();
+            canvas.setPseudospectrum(null);
             oscilloscope.clear();
             triggerSolveAndOverlays();
         } catch (IllegalArgumentException ex) {
@@ -433,10 +649,34 @@ public final class MainFrame extends JFrame {
         return ((Number) imKSpinner.getValue()).doubleValue();
     }
 
+    private double[] effectiveControlQ() {
+        if (usingCustomQ && currentQ != null && currentQ.length >= 2) {
+            return currentQ;
+        }
+        return linearQ(currentPoles);
+    }
+
+    private static double[] linearQ(double[] poles) {
+        double sum = 0.0;
+        for (double p : poles) {
+            sum += p;
+        }
+        return new double[] {-sum, 1.0};
+    }
+
+    private double getDelayTau() {
+        return ((Number) delaySpinner.getValue()).doubleValue();
+    }
+
+    private double getUMax() {
+        return ((Number) uMaxSpinner.getValue()).doubleValue();
+    }
+
     private void triggerSolveAndOverlays() {
         triggerSolve();
         triggerSweep();
         triggerFindEp();
+        schedulePseudospectrum();
     }
 
     private void triggerSolve() {
@@ -446,12 +686,17 @@ public final class MainFrame extends JFrame {
         final long epoch = stateEpoch.get();
         final boolean isControl = controlModeToggle.isSelected();
         final boolean includeZero = includeZeroCheck.isSelected();
+        final boolean resolveBits = literalFpBitsCheck.isSelected();
         double kRe = getKRe();
         double kIm = isControl ? 0.0 : getKIm();
+        double[] q = isControl ? effectiveControlQ() : (usingCustomQ ? currentQ : null);
+        double tau = isControl ? getDelayTau() : 0.0;
+        double uMax = isControl ? getUMax() : 0.0;
         try {
             bridge.solveAsync(
                 currentPoles, kRe, kIm, selectedMethod(),
                 isControl, includeZero,
+                q, tau, uMax, isControl, resolveBits,
                 resp -> {
                     if (epoch != stateEpoch.get()) {
                         return;
@@ -463,12 +708,51 @@ public final class MainFrame extends JFrame {
                     canvas.setCurrentRoots(resp.roots);
                     if (isControl) {
                         oscilloscope.setTimeDomain(resp.timeDomain);
+                        oscilloscope.setRobustness(resp.robustness);
                     }
                     updateStatus(kRe, kIm, resp.latencyMs);
                 }
             );
         } catch (IllegalArgumentException ex) {
             statusLabel.setText("Error (solve): " + ex.getMessage());
+        }
+    }
+
+    private void schedulePseudospectrum() {
+        if (!pseudospectraCheck.isSelected()) {
+            return;
+        }
+        pseudospectrumTimer.restart();
+    }
+
+    private void fetchPseudospectrum() {
+        if (bridge == null || !pseudospectraCheck.isSelected()) {
+            return;
+        }
+        final long epoch = stateEpoch.get();
+        final boolean isControl = controlModeToggle.isSelected();
+        double kRe = getKRe();
+        double kIm = isControl ? 0.0 : getKIm();
+        double[] q = isControl ? effectiveControlQ() : (usingCustomQ ? currentQ : null);
+        double[] bounds = canvas.getVisibleBounds();
+        try {
+            bridge.pseudospectrumAsync(
+                currentPoles, q, kRe, kIm,
+                bounds[0], bounds[1], bounds[2], bounds[3],
+                PSEUDOSPECTRUM_NX, PSEUDOSPECTRUM_NY,
+                resp -> {
+                    if (epoch != stateEpoch.get() || !pseudospectraCheck.isSelected()) {
+                        return;
+                    }
+                    if (!resp.isOk()) {
+                        statusLabel.setText("Error (pseudospectrum): " + resp.message);
+                        return;
+                    }
+                    canvas.setPseudospectrum(resp.pseudospectrum);
+                }
+            );
+        } catch (IllegalArgumentException ex) {
+            statusLabel.setText("Error (pseudospectrum): " + ex.getMessage());
         }
     }
 
@@ -492,6 +776,7 @@ public final class MainFrame extends JFrame {
                 }
                 canvas.setTrajectories(resp.trajectories);
                 canvas.autoFit();
+                schedulePseudospectrum();
                 updateStatus(kRe, kIm, resp.latencyMs);
             });
         } catch (IllegalArgumentException ex) {
@@ -519,6 +804,7 @@ public final class MainFrame extends JFrame {
                 }
                 canvas.setTrajectories(resp.trajectories);
                 canvas.autoFit();
+                schedulePseudospectrum();
                 updateStatus(kRe, kIm, resp.latencyMs);
             });
         } catch (IllegalArgumentException ex) {
@@ -533,8 +819,9 @@ public final class MainFrame extends JFrame {
         final long epoch = stateEpoch.get();
         double kRe = getKRe();
         double kIm = getKIm();
+        double[] q = (usingCustomQ && currentQ != null && currentQ.length >= 2) ? currentQ : null;
         try {
-            bridge.findEpAsync(currentPoles, resp -> {
+            bridge.findEpAsync(currentPoles, q, resp -> {
                 if (epoch != stateEpoch.get()) {
                     return;
                 }

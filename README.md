@@ -45,16 +45,24 @@ The new solver in `cpp_core/control_sim.hpp`, exported through `ep_compute_step_
 
 ![v2.0 Control Mode — EP2 Critical Damping](outputs/v2_control_ep2.png)
 
+### v3.0 Upgrades
+
+- **106-bit cluster-deflated solver (`EP3–EP6`):** resolves exact higher-order exceptional-point clusters using extended precision (`ep_solve_general`), coalescing roundoff-induced splits by default.
+- **General degree-$(n-2)$ feedback $Q(s)$:** exact arbitrary-order $\text{EP}_n$ design (`ep_construct_epn`) and closed-loop root finding for monic feedback polynomials $Q(s)$ up to degree $n - 1$.
+- **Transcendental loop-delay & actuator-input saturation simulator:** simulates delayed feedback ($\tau > 0$) and plant-input clamping ($u_{\max} > 0$) via `ep_compute_step_response_v3`, reporting `peak_u` and `saturated_pct`.
+- **Live Sherman–Morrison pseudospectrum & robustness HUD:** renders a translucent `100×80` resolvent heatmap ($\log_{10}\|(zI - M)^{-1}\|_2$) behind the complex plane alongside wrapped HUD badges for $M_s$, $\tau_{\text{crit}}$, $K_P$, and `SAT`.
+
 ## Verification / Tests
 
-Run the Control Engineering verification suite and the existing hardening checks:
+Run the v3.0 upgrade suite, the Control Engineering verification suite, and the hardening checks:
 
 ```powershell
+python tests/test_v3_upgrade.py
 python tests/test_control_v2.py
 python tests/test_hardening.py
 ```
 
-The v2.0 suite contains **6/6 control checks**: distinct poles, $\text{EP}_2$ critical damping, $\text{EP}_3$ triple-pole stabilization to $< 10^{-10}$, RHP instability clamping, slow-pole auto-scaling, and JSON IPC round-trip.
+The v3.0 suite contains **16/16 checks** covering exact $\text{EP}_n$ construction, general-$Q(s)$ root solving, loop delay, actuator saturation, pseudospectra, and robustness metrics. The v2.0 suite contains **6/6 control checks**: distinct poles, $\text{EP}_2$ critical damping, $\text{EP}_3$ triple-pole stabilization to $< 10^{-10}$, RHP instability clamping, slow-pole auto-scaling, and JSON IPC round-trip.
 
 ## Prerequisites
 - **C++:** MinGW-w64 `g++` (GCC 14+, C++17) + [Eigen 3.4.0](https://eigen.tuxfamily.org/) headers in `cpp_core/eigen/`
@@ -63,9 +71,22 @@ The v2.0 suite contains **6/6 control checks**: distinct poles, $\text{EP}_2$ cr
 
 ## Build & Run (Windows PowerShell)
 
-1. **Compile the C++ shared library:**
+1. **Compile the C++ shared library (3-object build, GCC 14+/16.2.0, ≤ 1.1 GB peak compile RAM):**
    ```powershell
-   g++ -O3 -Wall -Wextra -shared -std=c++17 -I./cpp_core/eigen cpp_core/ep_engine.cpp -static-libgcc -static-libstdc++ -o py_bridge/ep_engine.dll
+   g++ -O2 -Wall -Wextra -std=c++17 --param ggc-min-expand=20 --param ggc-min-heapsize=65536 -I./cpp_core/eigen -DEP_ENGINE_PART=1 -c cpp_core/ep_engine.cpp -o ep_engine.o
+   g++ -O2 -Wall -Wextra -std=c++17 --param ggc-min-expand=20 --param ggc-min-heapsize=65536 -I./cpp_core/eigen -DEP_ENGINE_PART=2 -c cpp_core/ep_engine.cpp -o delay_engine.o
+   g++ -O2 -Wall -Wextra -std=c++17 --param ggc-min-expand=20 --param ggc-min-heapsize=65536 -I./cpp_core/eigen -DEP_ENGINE_PART=3 -c cpp_core/ep_engine.cpp -o nonnormal.o
+   g++ -shared ep_engine.o delay_engine.o nonnormal.o -static-libgcc -static-libstdc++ -o py_bridge/ep_engine.dll
+   ```
+
+2. **Compile the Java 17 Swing UI (zero external JARs):**
+   ```powershell
+   javac --release 17 -Xlint:all -d java_ui/out java_ui/src/app/*.java
+   ```
+
+3. **Launch the desktop application:**
+   ```powershell
+   java -cp java_ui/out app.MainFrame
    ```
 
 

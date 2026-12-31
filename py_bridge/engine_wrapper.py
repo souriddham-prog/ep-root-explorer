@@ -6,6 +6,15 @@ Loads the native C-ABI solver and exposes:
     sweep_locus(a, k_min, k_max, steps=400, method=1) -> np.ndarray[complex128]
     sweep_loop(a, k_center, radius, turns=1, steps=600, method=1) -> np.ndarray[complex128]
 
+v3.0 additions (general feedback Q(s), loop delay, saturation, non-normality):
+
+    solve_general(a, k, q=None, tau=0.0, max_roots=None, resolve_input_bits=False)
+    construct_epn(a) -> dict(n, c, k_ep, q)
+    find_ep2_general(a, q=None) -> (s_ep2, k_ep2)
+    compute_step_response_v3(a, k_re, q=None, tau=0.0, u_max=0.0, ...) -> dict
+    compute_pseudospectrum_grid(a, k, re_min, re_max, im_min, im_max, nx, ny, q=None)
+    compute_robustness(a, k_re, q=None, tau=0.0) -> dict
+
 Method enum (per docs/CONTRACT.md):
     0 = SOLVER_COMPANION  (Eigen ComplexEigenSolver, recommended n <= 15)
     1 = SOLVER_ABERTH     (factored Aberth-Ehrlich, all n up to 30)
@@ -113,6 +122,36 @@ try:
 except AttributeError:
     # Keep older native libraries usable for all pre-v2.0 bridge commands.
     _lib.ep_compute_step_response = None
+
+# --- v3.0 exports ---------------------------------------------------------------
+_DOUBLE_P = ctypes.POINTER(ctypes.c_double)
+_INT_P = ctypes.POINTER(ctypes.c_int)
+_POLY_ARGS = [ctypes.c_int, _DOUBLE_P, ctypes.c_int, _DOUBLE_P]  # n, a, q_len, q
+_V3_SIGNATURES = {
+    # k_re, k_im, tau, flags, max_roots, out_roots, out_count
+    "ep_solve_general": _POLY_ARGS + [ctypes.c_double] * 3 + [ctypes.c_int] * 2 + [_DOUBLE_P, _INT_P],
+    # n, a, out_c, out_k, out_q
+    "ep_construct_epn": [ctypes.c_int] + [_DOUBLE_P] * 4,
+    # out_s, out_k, out_count
+    "ep_find_ep2_general": _POLY_ARGS + [_DOUBLE_P, _DOUBLE_P, _INT_P],
+    # k_re, tau, u_max, include_zero, num_samples, t_max_override, out_t, out_y, out_metrics
+    "ep_compute_step_response_v3": _POLY_ARGS + [ctypes.c_double] * 3 + [ctypes.c_int] * 2
+    + [ctypes.c_double] + [_DOUBLE_P] * 3,
+    # k_re, k_im, re_min, re_max, im_min, im_max, nx, ny, out_log10
+    "ep_compute_pseudospectrum_grid": _POLY_ARGS + [ctypes.c_double] * 6 + [ctypes.c_int] * 2 + [_DOUBLE_P],
+    # k_re, tau, out_robustness
+    "ep_compute_robustness": _POLY_ARGS + [ctypes.c_double] * 2 + [_DOUBLE_P],
+}
+for _name, _argtypes in _V3_SIGNATURES.items():
+    try:
+        _fn = getattr(_lib, _name)
+        _fn.argtypes = _argtypes
+        _fn.restype = ctypes.c_int
+    except AttributeError:
+        # Older native libraries keep serving every pre-v3.0 command.
+        setattr(_lib, _name, None)
+
+MAX_PSEUDOSPECTRUM_CELLS = 40000
 
 _RETURN_CODES = {
     0: "OK",
@@ -366,3 +405,151 @@ def sweep_loop(a, k_center, radius, turns=1, steps=600, method=SOLVER_ABERTH):
 
     return out.view(np.complex128).reshape(n_steps, n).copy()
 
+
+# --- v3.0 wrappers --------------------------------------------------------------
+def _native_v3(name):
+    fn = getattr(_lib, name)
+    if fn is None:
+        raise RuntimeError(f"{name}: native library does not export the v3.0 ABI")
+    return fn
+
+
+def _ptr(arr):
+    return arr.ctypes.data_as(_DOUBLE_P)
+
+
+def _prepare_feedback(q):
+    """Return ``(q_len, array, pointer)``; an omitted or empty q selects Q(s) = s - sum(a)."""
+    if q is None or len(q) == 0:
+        return 0, None, None
+    arr = np.ascontiguousarray(q, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError("feedback polynomial `q` must be a 1D sequence")
+    return int(arr.shape[0]), arr, _ptr(arr)
+
+
+def _none_if_negative(value):
+    value = float(value)
+    return None if value < 0.0 else value
+
+
+def solve_general(a, k, q=None, tau=0.0, max_roots=None, resolve_input_bits=False):
+    """Roots of prod(s - a_i) + (-1)^n K Q(s) exp(-tau s), sorted by descending real part.
+
+    ``q`` holds ascending monic coefficients. For ``tau == 0`` all n roots are
+    returned; otherwise the ``max_roots`` rightmost ones (default ``max(n, 8)``).
+    A cluster that is an exact EP to within input rounding is returned as one
+    repeated root unless ``resolve_input_bits`` asks for the literal doubles.
+    """
+    a_arr, n = _prepare_poles(a)
+    q_len, _q_arr, q_ptr = _prepare_feedback(q)
+    kc = complex(k)
+    limit = max(n, 8) if max_roots is None else int(max_roots)
+    if limit < 1:
+        raise ValueError("ep_solve_general: max_roots must be >= 1")
+    out = np.zeros(2 * limit, dtype=np.float64)
+    count = ctypes.c_int(0)
+    ret = _native_v3("ep_solve_general")(
+        n, _ptr(a_arr), q_len, q_ptr, kc.real, kc.imag, float(tau),
+        int(bool(resolve_input_bits)), limit, _ptr(out), ctypes.byref(count),
+    )
+    _check_ret("ep_solve_general", ret)
+    return out.view(np.complex128)[:count.value].copy()
+
+
+def construct_epn(a):
+    """Exact EP_n design: center ``c``, gain ``k_ep`` and ascending monic ``q`` of degree n - 2."""
+    a_arr, n = _prepare_poles(a)
+    c, k_ep = ctypes.c_double(0.0), ctypes.c_double(0.0)
+    q = np.zeros(max(n - 1, 1), dtype=np.float64)
+    ret = _native_v3("ep_construct_epn")(n, _ptr(a_arr), ctypes.byref(c), ctypes.byref(k_ep), _ptr(q))
+    if ret == -1:
+        raise ValueError("ep_construct_epn: INVALID_ARGS (need 3 to 64 distinct finite real poles)")
+    _check_ret("ep_construct_epn", ret)
+    return {"n": n, "c": float(c.value), "k_ep": float(k_ep.value), "q": q.tolist()}
+
+
+def find_ep2_general(a, q=None):
+    """All EP2 candidates ``(s, K)`` for general Q(s), from g'(s) = 0 and K = -1/g(s)."""
+    a_arr, n = _prepare_poles(a)
+    q_len, _q_arr, q_ptr = _prepare_feedback(q)
+    size = 2 * (n + max(q_len, 2))
+    s, k = np.zeros(size, dtype=np.float64), np.zeros(size, dtype=np.float64)
+    count = ctypes.c_int(0)
+    ret = _native_v3("ep_find_ep2_general")(
+        n, _ptr(a_arr), q_len, q_ptr, _ptr(s), _ptr(k), ctypes.byref(count)
+    )
+    _check_ret("ep_find_ep2_general", ret)
+    return s.view(np.complex128)[:count.value].copy(), k.view(np.complex128)[:count.value].copy()
+
+
+def compute_step_response_v3(
+    a, k_re, q=None, tau=0.0, u_max=0.0, include_zero=False, num_samples=250, t_max_override=0.0
+):
+    """Step response with optional feedback polynomial, loop delay and actuator limit.
+
+    Returns the v2.0 fields plus ``peak_u`` and ``saturated_pct``.
+    """
+    a_arr, n = _prepare_poles(a)
+    q_len, _q_arr, q_ptr = _prepare_feedback(q)
+    n_samples = int(num_samples)
+    if n_samples < 2:
+        raise ValueError("ep_compute_step_response_v3: num_samples must be >= 2")
+    out_t = np.zeros(n_samples, dtype=np.float64)
+    out_y = np.zeros(n_samples, dtype=np.float64)
+    m = np.zeros(7, dtype=np.float64)
+    ret = _native_v3("ep_compute_step_response_v3")(
+        n, _ptr(a_arr), q_len, q_ptr, float(k_re), float(tau), float(u_max), int(bool(include_zero)),
+        n_samples, float(t_max_override), _ptr(out_t), _ptr(out_y), _ptr(m),
+    )
+    _check_ret("ep_compute_step_response_v3", ret)
+    return {
+        "stable": bool(m[0]),
+        "zeta": _none_if_negative(m[1]),
+        "overshoot_pct": _none_if_negative(m[2]),
+        "settling_time": _none_if_negative(m[3]),
+        "t_max": float(m[4]),
+        "peak_u": _none_if_negative(m[5]),
+        "saturated_pct": _none_if_negative(m[6]),
+        "t": out_t.tolist(),
+        "y": out_y.tolist(),
+    }
+
+
+def compute_pseudospectrum_grid(a, k, re_min, re_max, im_min, im_max, nx, ny, q=None):
+    """log10 of the resolvent 2-norm of M(K), as a flat row-major array (iy * nx + ix)."""
+    a_arr, n = _prepare_poles(a)
+    q_len, _q_arr, q_ptr = _prepare_feedback(q)
+    kc = complex(k)
+    nx, ny = int(nx), int(ny)
+    if nx < 2 or ny < 2 or nx * ny > MAX_PSEUDOSPECTRUM_CELLS:
+        raise ValueError(
+            f"pseudospectrum grid needs nx, ny >= 2 and nx * ny <= {MAX_PSEUDOSPECTRUM_CELLS}"
+        )
+    out = np.zeros(nx * ny, dtype=np.float64)
+    ret = _native_v3("ep_compute_pseudospectrum_grid")(
+        n, _ptr(a_arr), q_len, q_ptr, kc.real, kc.imag,
+        float(re_min), float(re_max), float(im_min), float(im_max), nx, ny, _ptr(out),
+    )
+    _check_ret("ep_compute_pseudospectrum_grid", ret)
+    return out
+
+
+def compute_robustness(a, k_re, q=None, tau=0.0):
+    """Sensitivity peak, critical delay, gain margin and largest Petermann factor for real K."""
+    a_arr, n = _prepare_poles(a)
+    q_len, _q_arr, q_ptr = _prepare_feedback(q)
+    m = np.zeros(6, dtype=np.float64)
+    ret = _native_v3("ep_compute_robustness")(
+        n, _ptr(a_arr), q_len, q_ptr, float(k_re), float(tau), _ptr(m)
+    )
+    _check_ret("ep_compute_robustness", ret)
+    return {
+        "m_s": _none_if_negative(m[0]),
+        "tau_crit": _none_if_negative(m[1]),
+        "delay_independent": bool(m[1] == -1.0),
+        "omega_pc": _none_if_negative(m[2]),
+        "gain_margin": _none_if_negative(m[3]),
+        "infinite_gain_margin": bool(m[3] == -1.0),
+        "max_petermann": _none_if_negative(m[4]),
+    }
